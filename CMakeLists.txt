@@ -35,15 +35,12 @@ if((CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility-inlines-hidden")
 endif()
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(CMAKE_CXX_STANDARD 17)
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(CMAKE_CXX_STANDARD 17)
-elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    set(CMAKE_CXX_STANDARD 17)
-else()
-    message(WARNING "C++ standard could not be set because compiler is not GNU, Clang or MSVC.")
-endif()
+# Require C++17 on every toolchain (GNU, Clang, AppleClang, MSVC alike).
+# STANDARD_REQUIRED makes a toolchain that cannot provide it a hard error rather
+# than a silent downgrade; EXTENSIONS OFF selects -std=c++17 over -std=gnu++17.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Misc options
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND
@@ -121,7 +118,8 @@ endif()
 # Find gnuradio build dependencies
 ########################################################################
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/Modules)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+# NB: no manual -std= flag here; CMAKE_CXX_STANDARD above handles it portably
+# (a hardcoded -std=c++17 is not valid for MSVC and can conflict with CMake's own).
 find_package(CppUnit)
 if(NOT CPPUNIT_FOUND)
     message(FATAL_ERROR "CppUnit required to compile op25")
@@ -142,13 +140,13 @@ if(NOT EXISTS /usr/include/spdlog/fmt/bundled)
   ADD_DEFINITIONS(-DSPDLOG_FMT_EXTERNAL=1)
 endif()
 
-execute_process(COMMAND python${OP25_PYTHON_VER} -c "
+execute_process(COMMAND ${PYTHON_EXECUTABLE} -c "
 import os
 import sys
-from distutils import sysconfig
-pfx = '/usr/local'
+import sysconfig
+pfx = '${CMAKE_INSTALL_PREFIX}'
 m1 = os.path.join('lib', 'python' + '.'.join(sys.version.split('.')[:2]), 'dist-packages')
-m2 = sysconfig.get_python_lib(plat_specific=True, prefix='')
+m2 = sysconfig.get_path('platlib', vars={'base': '', 'platbase': ''}).lstrip(os.sep)
 f1 = os.path.join(pfx, m1)
 f2 = os.path.join(pfx, m2)
 ok2 = f2 in sys.path
