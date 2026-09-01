@@ -66,6 +66,64 @@ var audioCtx = null;
 var audioChannels = {};
 var muteAudioAtStartup = false;
 const WS_AUDIO_SAMPLE_RATE = 8000;
+
+// OP25's websocket audio is raw vocoder output with no AGC anywhere in the
+// chain, so call-to-call level varies by roughly 25 dB. These mirror the
+// server-side recorder's normalisation so live, replay and archived audio
+// all sit at a comparable level. Target is in normalised float units
+// (3000/32768 from the recorder). Gain falls fast on loud audio and rises
+// slowly on quiet audio, so a loud call never blasts before it settles.
+const AGC_TARGET_RMS   = 0.0915;
+const AGC_MAX_GAIN     = 12.0;
+const AGC_MIN_GAIN     = 0.25;
+const AGC_SILENCE_RMS  = 0.0015;   // below this, hold gain: do not amplify noise
+const AGC_CEILING      = 0.85;     // per-frame peak bound, about -1.4 dBFS
+const AGC_ATTACK_TC    = 0.005;    // seconds, gain decreasing (must be fast)
+const AGC_RELEASE_TC   = 0.20;     // seconds, gain increasing
+
+function rms_of(floatArray) {
+    var sum = 0.0;
+    for (var i = 0; i < floatArray.length; i++)
+        sum += floatArray[i] * floatArray[i];
+    return floatArray.length ? Math.sqrt(sum / floatArray.length) : 0.0;
+}
+
+// Peak-limited static normalisation, used for replay where the whole buffer
+// is known up front. Same rule as the recorder: hit the target RMS unless
+// that would push the peak past the ceiling.
+function normalize_buffer(floatArray) {
+    var rms = rms_of(floatArray);
+    if (rms < AGC_SILENCE_RMS) return 1.0;
+    var gain = AGC_TARGET_RMS / rms;
+    var peak = 0.0;
+    for (var i = 0; i < floatArray.length; i++) {
+        var v = Math.abs(floatArray[i]);
+        if (v > peak) peak = v;
+    }
+    if (peak * gain > AGC_CEILING) gain = AGC_CEILING / peak;
+    gain = Math.min(AGC_MAX_GAIN, Math.max(AGC_MIN_GAIN, gain));
+    for (var j = 0; j < floatArray.length; j++)
+        floatArray[j] *= gain;
+    return gain;
+}
+
+// Per-channel gain stage feeding a safety limiter, built once per channel.
+function ensure_audio_chain(state) {
+    if (state.gainNode) return state.gainNode;
+    var g = audioCtx.createGain();
+    g.gain.value = 1.0;
+    var lim = audioCtx.createDynamicsCompressor();
+    lim.threshold.value = -1.0;
+    lim.knee.value = 0.0;
+    lim.ratio.value = 20.0;
+    lim.attack.value = 0.003;
+    lim.release.value = 0.10;
+    g.connect(lim);
+    lim.connect(audioCtx.destination);
+    state.gainNode = g;
+    state.agcGain = 1.0;
+    return g;
+}
 const AUDIO_RECORDING_DB_NAME = "op25-call-audio";
 const AUDIO_RECORDING_DB_VERSION = 1;
 const AUDIO_RECORDING_MATCH_WINDOW_MS = 90000;
@@ -3372,6 +3430,7 @@ function replay_call_recording_from_row(row) {
             var out = buffer.getChannelData(0);
             for (var i = 0; i < pcm.length; i++)
                 out[i] = pcm[i] / 32768.0;
+            normalize_buffer(out);
 
             if (activeReplaySource) {
                 try { activeReplaySource.stop(); } catch(e) {}
@@ -3494,9 +3553,25 @@ function audio_play(channel) {
         var ch = buffer.getChannelData(0);
         for (var i = 0; i < samples.length; i++)
             ch[i] = samples[i] / 32768.0;
+        var gainNode = ensure_audio_chain(state);
+        var rms = rms_of(ch);
+        if (rms > AGC_SILENCE_RMS) {
+            var want = AGC_TARGET_RMS / rms;
+            var pk = 0.0;
+            for (var k = 0; k < ch.length; k++) {
+                var av = Math.abs(ch[k]);
+                if (av > pk) pk = av;
+            }
+            if (pk > 0.0)
+                want = Math.min(want, AGC_CEILING / pk);
+            want = Math.min(AGC_MAX_GAIN, Math.max(AGC_MIN_GAIN, want));
+            var tc = (want < state.agcGain) ? AGC_ATTACK_TC : AGC_RELEASE_TC;
+            state.agcGain = want;
+            gainNode.gain.setTargetAtTime(want, state.nextPlayTime, tc);
+        }
         var source = audioCtx.createBufferSource();
         source.buffer = buffer;
-        source.connect(audioCtx.destination);
+        source.connect(gainNode);
         source.start(state.nextPlayTime);
         state.nextPlayTime += buffer.duration;
     }
