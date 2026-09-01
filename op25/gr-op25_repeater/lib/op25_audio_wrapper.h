@@ -36,6 +36,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
+#include <utility>
 
 // Singleton class
 class op25_audio_wrapper {
@@ -58,8 +60,20 @@ public:
         // threadsafety guard
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // map.emplace() will either return iterator to an existing object, or create a new object
-        auto const [it, created] = audioMap.try_emplace(msgq_id, options, logger, debug, msgq_id);
+        // op25_audio holds a std::mutex, so it is neither copyable nor movable.
+        // Construct it in place in the map node via piecewise_construct: this is
+        // portable to any C++11-or-later standard library, whereas map::try_emplace
+        // requires C++17 and is not uniformly available across toolchains (notably
+        // older AppleClang/libc++). Avoids the heap indirection of a unique_ptr map.
+        bool created = false;
+        auto it = audioMap.find(msgq_id);
+        if (it == audioMap.end()) {
+            auto const result = audioMap.emplace(std::piecewise_construct,
+                                                 std::forward_as_tuple(msgq_id),
+                                                 std::forward_as_tuple(options, logger, debug, msgq_id));
+            it      = result.first;
+            created = result.second;
+        }
         if (debug >= 10) {
             if (created) {
                 fprintf(stderr, "%s op25_audio_wrapper::get_op25_audio: created new op25_audio object\n", logger.get(msgq_id));
