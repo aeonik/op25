@@ -91,6 +91,8 @@ class device(object):
         self.name = config['name']
         self.args = config['args']
         self.tunable = bool(from_dict(config, 'tunable', False))
+        self.freq_corr_supported = not str(self.args).startswith('bladerf')
+        self.fine_tune = int(from_dict(config, 'fine_tune', 0))
 
         sys.stderr.write('device: %s\n' % config)
         if config['args'] == 'iqsrc':
@@ -151,7 +153,8 @@ class device(object):
                 self.src.set_gain(int(gain), str(name))
 
             self.ppm = float(from_dict(config, 'ppm', "0.0"))
-            self.src.set_freq_corr(int(round(self.ppm)))
+            if self.freq_corr_supported:
+                self.src.set_freq_corr(int(round(self.ppm)))
 
             self.src.set_sample_rate(config['rate'])
             #self.sample_rate = config['rate']
@@ -161,11 +164,17 @@ class device(object):
 
             self.frequency = int(from_dict(config, 'frequency', 800000000))
             self.fractional_corr = int((int(round(self.ppm)) - self.ppm) * (self.frequency/1e6))
-            self.src.set_center_freq(self.frequency + self.offset)
+            self.src.set_center_freq(self.center_frequency())
             self.usable_bw = float(from_dict(config, 'usable_bw_pct', 1.0))
 
     def get_ppm(self):
         return self.ppm
+
+    def center_frequency(self):
+        return self.frequency + self.offset + self.fine_tune
+
+    def relative_frequency(self, target_frequency):
+        return self.offset + self.frequency + self.fractional_corr - target_frequency
 
     def set_debug(self, dbglvl):
         pass
@@ -216,7 +225,7 @@ class channel(object):
                              filter_type = filter_type,
                              usable_bw = self.device.usable_bw,
                              excess_bw = float(from_dict(config, 'excess_bw', 0.2)),
-                             relative_freq = ((dev.frequency + dev.offset + dev.fractional_corr) - self.frequency),
+                             relative_freq = dev.relative_frequency(self.frequency),
                              offset = dev.offset,
                              if_rate = config['if_rate'],
                              symbol_rate = self.symbol_rate)
@@ -229,7 +238,7 @@ class channel(object):
                              filter_type = config['filter_type'],
                              usable_bw = self.device.usable_bw,
                              excess_bw = float(from_dict(config, 'excess_bw', 0.2)),
-                             relative_freq = ((dev.frequency + dev.offset + dev.fractional_corr) - self.frequency),
+                             relative_freq = dev.relative_frequency(self.frequency),
                              offset = dev.offset,
                              if_rate = config['if_rate'],
                              symbol_rate = self.symbol_rate)
@@ -249,7 +258,7 @@ class channel(object):
             sys.stderr.write("%s [%d] crypt behavior: %d\n" % (log_ts.get(), self.msgq_id, int(crypt_behavior)))
         
         # Relative-tune the demodulator
-        if not self.demod.set_relative_frequency((dev.frequency + dev.offset + dev.fractional_corr) - self.frequency):
+        if not self.demod.set_relative_frequency(dev.relative_frequency(self.frequency)):
             sys.stderr.write("%s [%d] Unable to initialize demod to freq: %d, using device freq: %d\n" % (log_ts.get(), self.msgq_id, self.frequency, dev.frequency))
             self.frequency = dev.frequency
 
@@ -326,6 +335,14 @@ class channel(object):
         else:
             self.sinks[plot][0].gnuplot.set_interval(self.tb.curses_plot_interval)
 
+    def update_fft_plot_frequency(self):
+        if 'fft' not in self.sinks:
+            return
+        sink = self.sinks['fft'][0]
+        sink.set_offset(self.device.offset)
+        sink.set_center_freq(self.device.frequency)
+        sink.set_relative_freq(self.device.frequency - self.frequency)
+
     def toggle_plot(self, plot_type):
         if plot_type == 1:
             self.toggle_fft_plot()
@@ -398,9 +415,7 @@ class channel(object):
             sink = fft_sink_c(plot_name=("Ch:%s" % self.name), chan=self.msgq_id, out_q=self.tb.ui_in_q)
             self.sinks['fft'] = (sink, self.toggle_fft_plot)
             self.set_plot_destination('fft')
-            sink.set_offset(self.device.offset)
-            sink.set_center_freq(self.device.frequency)
-            sink.set_relative_freq(self.device.frequency - self.frequency)
+            self.update_fft_plot_frequency()
             sink.set_width(self.device.sample_rate)
             self.tb.lock()
             self.demod.connect_complex('src', sink)
@@ -452,27 +467,25 @@ class channel(object):
         old_freq = self.frequency
         self.frequency = freq
 
-        if not self.demod.set_relative_frequency(self.device.offset + self.device.frequency + self.device.fractional_corr - freq): # First attempt relative tune
+        if not self.demod.set_relative_frequency(self.device.relative_frequency(freq)): # First attempt relative tune
             if self.device.tunable:                                                                  # then hard tune if allowed
                 self.device.frequency = self.frequency
                 if self.device.src is not None:
-                    self.device.src.set_center_freq(self.frequency + self.device.offset)
+                    self.device.src.set_center_freq(self.device.center_frequency())
                 self.device.fractional_corr = int((int(round(self.device.ppm)) - self.device.ppm) * (self.device.frequency/1e6))        # Calc frac ppm using new freq
-                self.demod.set_relative_frequency(self.device.offset + self.device.frequency + self.device.fractional_corr - freq)
+                self.demod.set_relative_frequency(self.device.relative_frequency(freq))
                 if self.verbosity >= 9:
-                    sys.stderr.write("%s [%d] Hardware tune: dev_freq(%d), dev_off(%d), dev_frac(%d), tune_freq(%d)\n" % (log_ts.get(), self.msgq_id, self.device.frequency, self.device.offset, self.device.fractional_corr, (self.device.frequency - (self.device.offset + self.device.frequency + self.device.fractional_corr - freq))))
+                    sys.stderr.write("%s [%d] Hardware tune: dev_freq(%d), dev_off(%d), dev_frac(%d), dev_fine(%d), tune_freq(%d)\n" % (log_ts.get(), self.msgq_id, self.device.frequency, self.device.offset, self.device.fractional_corr, self.device.fine_tune, (self.device.frequency - self.device.relative_frequency(freq))))
             else:                                                                                    # otherwise fail and reset to prev freq
-                self.demod.set_relative_frequency(self.device.offset + self.device.frequency + self.device.fractional_corr - old_freq)
+                self.demod.set_relative_frequency(self.device.relative_frequency(old_freq))
                 self.frequency = old_freq
                 if self.verbosity:
                     sys.stderr.write("%s [%d] Unable to tune %s to frequency %f\n" % (log_ts.get(), self.msgq_id, self.name, (freq/1e6)))
                 return False
         else:
             if self.verbosity >= 9:
-                sys.stderr.write("%s [%d] Relative tune: dev_freq(%d), dev_off(%d), dev_frac(%d), tune_freq(%d)\n" % (log_ts.get(), self.msgq_id, self.device.frequency, self.device.offset, self.device.fractional_corr, (self.device.frequency - (self.device.offset + self.device.frequency + self.device.fractional_corr - freq))))
-        if 'fft' in self.sinks:
-                self.sinks['fft'][0].set_center_freq(self.device.frequency)
-                self.sinks['fft'][0].set_relative_freq(self.device.frequency - freq)
+                sys.stderr.write("%s [%d] Relative tune: dev_freq(%d), dev_off(%d), dev_frac(%d), dev_fine(%d), tune_freq(%d)\n" % (log_ts.get(), self.msgq_id, self.device.frequency, self.device.offset, self.device.fractional_corr, self.device.fine_tune, (self.device.frequency - self.device.relative_frequency(freq))))
+        self.update_fft_plot_frequency()
         if self.verbosity >= 9:
             sys.stderr.write("%s [%d] Tuning to frequency %f\n" % (log_ts.get(), self.msgq_id, (freq/1e6)))
         #self.demod.reset()          # reset gardner-costas tracking loop NOTE: tuning appears to be faster without this step
@@ -480,13 +493,62 @@ class channel(object):
         return True
 
     def adj_tune(self, adjustment): # ideally this would all be done at the device level but the demod belongs to the channel object
-        self.device.ppm -= get_fractional_ppm(self.device.frequency, adjustment)
-        if self.device.src is not None:
-            self.device.src.set_freq_corr(int(round(self.device.ppm)))
-            self.device.src.set_center_freq(self.device.frequency + self.device.offset)
-        self.device.fractional_corr = int((int(round(self.device.ppm)) - self.device.ppm) * (self.device.frequency/1e6))
-        self.demod.set_relative_frequency(self.device.offset + self.device.frequency + self.device.fractional_corr - self.frequency)
+        if self.device.freq_corr_supported:
+            self.device.ppm -= get_fractional_ppm(self.device.frequency, adjustment)
+            if self.device.src is not None:
+                self.device.src.set_freq_corr(int(round(self.device.ppm)))
+                self.device.src.set_center_freq(self.device.center_frequency())
+            self.device.fractional_corr = int((int(round(self.device.ppm)) - self.device.ppm) * (self.device.frequency/1e6))
+        else:
+            self.device.fine_tune += int(adjustment)
+            if self.device.src is not None:
+                self.device.src.set_center_freq(self.device.center_frequency())
+        self.demod.set_relative_frequency(self.device.relative_frequency(self.frequency))
+        self.update_fft_plot_frequency()
+        if self.verbosity >= 1:
+            sys.stderr.write("%s [%d] Fine tune adjustment: request(%d Hz), lo_fine_tune(%d Hz), ppm(%f)\n" % (log_ts.get(), self.msgq_id, adjustment, self.device.fine_tune, self.device.ppm))
         self.demod.reset()          # reset gardner-costas tracking loop
+
+    def auto_center(self, search_hz=25000, max_adjust_hz=12000):
+        if not self.device.tunable:
+            return {'json_type': 'auto_center',
+                    'status': 'error',
+                    'error': 'auto center is disabled on shared wideband devices',
+                    'tuner': self.msgq_id}
+
+        if 'fft' not in self.sinks:
+            self.toggle_fft_plot()
+            return {'json_type': 'auto_center',
+                    'status': 'warming',
+                    'message': 'spectrum enabled; try center again',
+                    'tuner': self.msgq_id}
+
+        result = self.sinks['fft'][0].get_power_center(self.frequency, search_hz=search_hz)
+        result['json_type'] = 'auto_center'
+        result['tuner'] = self.msgq_id
+        if not result.get('ok', False):
+            result['status'] = 'error'
+            if self.verbosity >= 1:
+                sys.stderr.write("%s [%d] Auto center failed: %s\n" % (log_ts.get(), self.msgq_id, result.get('error', 'unknown')))
+            return result
+
+        adjustment = int(round(result['offset_hz']))
+        if abs(adjustment) > max_adjust_hz:
+            result['status'] = 'error'
+            result['error'] = 'nearest peak is outside safe adjustment window'
+            result['max_adjust_hz'] = max_adjust_hz
+            if self.verbosity >= 1:
+                sys.stderr.write("%s [%d] Auto center rejected: adjustment(%d Hz), max(%d Hz)\n" % (log_ts.get(), self.msgq_id, adjustment, max_adjust_hz))
+            return result
+
+        result['status'] = 'ok'
+        result['applied_hz'] = adjustment
+        if abs(adjustment) >= 10:
+            self.adj_tune(adjustment)
+        result['fine_tune'] = self.device.fine_tune
+        if self.verbosity >= 1:
+            sys.stderr.write("%s [%d] Auto center: target(%f), center(%f), adjustment(%d Hz), fine_tune(%d Hz), snr(%0.1f dB)\n" % (log_ts.get(), self.msgq_id, (result['target_hz']/1e6), (result['center_hz']/1e6), adjustment, self.device.fine_tune, result.get('snr_db', 0.0)))
+        return result
 
     def configure_p25_tdma(self, params):
         set_tdma = False
@@ -870,6 +932,17 @@ class rx_block (gr.top_block):
             msgq_id = int(msg.arg2())
             self.find_channel(msgq_id).adj_tune(freq)
             ui_rsp.append({'json_type': "ok", 'uuid': m_uuid})
+        elif s == 'auto_center':
+            search_hz = int(d.get('arg1', msg.arg1()) or 25000)
+            if search_hz <= 0:
+                search_hz = 25000
+            msgq_id = int(d.get('arg2', msg.arg2()) or 0)
+            if msgq_id < 0 or msgq_id >= len(self.channels):
+                ui_rsp.append({'json_type': 'auto_center', 'status': 'error', 'error': 'channel not found', 'uuid': m_uuid})
+            else:
+                js = self.find_channel(msgq_id).auto_center(search_hz=search_hz)
+                js['uuid'] = m_uuid
+                ui_rsp.append(js)
         elif s == 'set_debug':
             dbglvl = int(msg.arg1())
             self.set_debug(dbglvl)
@@ -902,6 +975,15 @@ class rx_block (gr.top_block):
             msgq_id = int(d.get('arg2', msg.arg2()) or 0)
             if self.trunking is not None and self.trunk_rx is not None:
                 js = self.trunk_rx.set_scan_group(scan_group, msgq_id)
+                js['uuid'] = m_uuid
+                ui_rsp.append(js)
+            else:
+                ui_rsp.append({'json_type': 'error', 'error': 'trunking not enabled', 'uuid': m_uuid})
+        elif s == 'set_trunk_site' or s == 'set_trunk':
+            trunk_site = d.get('arg1', msg.arg1())
+            msgq_id = int(d.get('arg2', msg.arg2()) or 0)
+            if self.trunking is not None and self.trunk_rx is not None:
+                js = self.trunk_rx.set_trunk_site(trunk_site, msgq_id)
                 js['uuid'] = m_uuid
                 ui_rsp.append(js)
             else:
@@ -957,6 +1039,7 @@ class rx_block (gr.top_block):
         params = json.loads(self.trunk_rx.get_chan_status())   # extract data from all channels
         for rx_id in params['channels']:                       # iterate and convert stream name to url
             params[rx_id]['ppm'] = self.find_channel(int(rx_id)).device.get_ppm()
+            params[rx_id]['fine_tune'] = self.find_channel(int(rx_id)).device.fine_tune
             params[rx_id]['capture'] = False if self.find_channel(int(rx_id)).raw_sink is None else True
             params[rx_id]['error'] = self.find_channel(int(rx_id)).get_error()
             s_name = params[rx_id]['stream']

@@ -66,6 +66,15 @@ var audioCtx = null;
 var audioChannels = {};
 var muteAudioAtStartup = false;
 const WS_AUDIO_SAMPLE_RATE = 8000;
+const AUDIO_RECORDING_DB_NAME = "op25-call-audio";
+const AUDIO_RECORDING_DB_VERSION = 1;
+const AUDIO_RECORDING_MATCH_WINDOW_MS = 90000;
+const AUDIO_RECORDING_PREBUFFER_BYTES = WS_AUDIO_SAMPLE_RATE * 2 * 2; // 2 seconds of mono s16 audio
+var audioRecordingDbPromise = null;
+var audioRecordingDbDisabled = false;
+var activeAudioRecordings = {};
+var audioRecordingPrebuffers = {};
+var activeReplaySource = null;
 var enc_sym = "&#216;";
 // var presets = [];
 var site_alias = [];
@@ -73,6 +82,9 @@ var newPresets = [];
 var noPresetsCounter = 0;
 var scanGroups = [];
 var activeScanGroup = null;
+var trunkSites = [];
+var activeTrunkSite = null;
+var autoCenterResetTimer = null;
 localStorage.setItem('getConfigBtn', 0);
 
 var lg_step = 1200;  				// these are defaults, they are updated in term_config() if present.
@@ -149,6 +161,7 @@ document.addEventListener("DOMContentLoaded", function() {
 	}
 	    	
 	loadSettingsFromLocalStorage();	
+	restore_recorded_call_rows();
 	
 	const sizeInput = document.getElementById("plotSizeControl");
   
@@ -181,7 +194,7 @@ document.addEventListener("DOMContentLoaded", function() {
 
 	document.addEventListener('click', function initAudioCtx() {
 		if (!muteAudioAtStartup && !audioCtx) {
-			audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: WS_AUDIO_SAMPLE_RATE });
+			audioCtx = ensure_audio_context();
 			Object.keys(audioChannels).forEach(function(ch) { audio_play(ch); });
 		}
 	}, { once: true });
@@ -338,11 +351,9 @@ function update_plot_images_from_stream() {
 
         if (i < frames.length) {
             const frame = frames[i];
-            if (img.dataset.plotFile !== frame.file) {
-                img.src = frame.data_uri;
-                img.dataset.plotFile = frame.file;
-                img.dataset.plotMode = frame.mode;
-            }
+            img.src = frame.data_uri;
+            img.dataset.plotFile = frame.file;
+            img.dataset.plotMode = frame.mode;
             img.style.display = "";
         } else {
             img.style.display = "none";
@@ -451,6 +462,7 @@ function change_freq(d) {
 function channel_update(d) {
 
 	lastChannelData = d;
+	track_audio_recordings(d);
 	channel_table(d);   // updates the channels table
 
     if (d['channels'] != undefined) {
@@ -517,6 +529,13 @@ function channel_update(d) {
             c_freq = d[c_id]['freq'];
 			            
             c_ppm = d[c_id]['ppm'];
+            if (d[c_id]['fine_tune'] != undefined) {
+                fine_tune = d[c_id]['fine_tune'];
+            }
+            const errorEl = document.getElementById('errorVal');
+            if (errorEl && fine_tune != null) {
+                errorEl.title = "Fine tune: " + fine_tune + " Hz";
+            }
             if (d[c_id]['error'] != undefined) {
                 error_val = d[c_id]['error'];
                 document.getElementById('errorVal').innerText = error_val + " Hz";
@@ -1599,9 +1618,10 @@ function call_log(d) {
 
 	// appends call history table when call history source is Voice Grant (Python)
 
-	const configuredSource = document.getElementById("callHistorySource").value;
-	if (configuredSource !== "voice") {
-	  return;
+	const configuredSourceEl = document.getElementById("callHistorySource");
+	if (configuredSourceEl && configuredSourceEl.value !== "voice") {
+	  configuredSourceEl.value = "voice";
+	  localStorage.setItem("callHistorySource", "voice");
 	}
 	
 	if (d['log'].length == 0)
@@ -1613,6 +1633,37 @@ function call_log(d) {
 	titleTh.innerText = "Call History - Voice Grants";
 	
 	const tableBody = document.getElementById("callHistoryBody");
+
+	function find_recent_voice_log_row(logKey, nowMs, ttlMs) {
+		const rows = tableBody.querySelectorAll("tr[data-voice-log-key]");
+		for (let i = 0; i < rows.length; i++) {
+			const row = rows[i];
+			if (row.dataset.voiceLogKey !== logKey)
+				continue;
+			const lastSeen = Number(row.dataset.voiceLastSeen || 0);
+			if ((nowMs - lastSeen) <= ttlMs)
+				return row;
+		}
+		return null;
+	}
+
+	function update_voice_log_row(row, nowMs, displayTtag, displayRtag, rid, recMeta) {
+		row.dataset.voiceLastSeen = String(nowMs);
+		if (rid)
+			row.dataset.voiceRid = String(rid);
+		if (row.cells.length >= 6) {
+			if (displayTtag && row.cells[4].textContent.indexOf("Talkgroup ") === 0)
+				row.cells[4].textContent = displayTtag;
+			if (rid && Number(row.dataset.voiceRid || 0) !== 0)
+				row.cells[5].textContent = displayRtag;
+		}
+		find_audio_recording_for_row(row).then(function(rec) {
+			if (!rec)
+				return;
+			update_recording_meta_from_log(rec, recMeta);
+			attach_recording_to_row(row, rec);
+		});
+	}
 	
 		logs.forEach(log => {
 			// Convert epoch time to Date
@@ -1627,34 +1678,54 @@ function call_log(d) {
 			// Assign remaining fields to variables
 			const sysid = (log.sysid != null ? log.sysid : 0).toString(16).toUpperCase().padStart(3, '0');
 			const tgid = log.tgid;
-			const tgtag = log.tgtag;
-			  var rid = log.rid;
-			const rtag = log.rtag;
-			const rcvr = log.rcvr;
+			const tgtag = log.tgtag || "";
+			  var rid = log.rid || 0;
+			const rtag = log.rtag || "";
+			const rcvr = log.rcvr == null ? "" : log.rcvr;
 			const prio = log.prio;
-			const rcvrtag = log.rcvrtag.substring(0, 10) || "";
+			const rcvrtag = (log.rcvrtag || "").substring(0, 10) || "";
 			const freq = (log.freq / 1000000.0).toFixed(6);
+			const freqHz = audio_recording_freq_hz(log.freq);
 			  var slot = log.slot;
-				
-			if (rid == 0)
-				return;  // srcaddr not yet known; a follow-up log entry with the real ID will arrive
+			if (slot == null)
+				slot = "-";
 
-			const logKey = sysid + "|" + tgid + "|" + rid;
+			const logKey = sysid + "|" + tgid + "|" + rcvr + "|" + freq + "|" + slot;
 			const nowMs = Date.now();
-			const ttlMs = (Number(MAX_HISTORY_SECONDS) || 5) * 1000;
+			const ttlMs = Math.max(Number(MAX_HISTORY_SECONDS) || 5, 12) * 1000;
+
+			const displayRtag = (rid && rtag !== "") ? rtag : (rid ? "ID: " + rid : "-");
+			const displayTtag = (tgtag !== "") ? tgtag : "Talkgroup " + tgid;
+			const recMeta = {
+				sysid: sysid,
+				tag: displayTtag,
+				rid: rid,
+				rtag: displayRtag,
+				slot: slot,
+				prio: prio
+			};
+
+			const existingRow = find_recent_voice_log_row(logKey, nowMs, ttlMs);
+			if (existingRow) {
+				callLogSeen.set(logKey, nowMs);
+				update_voice_log_row(existingRow, nowMs, displayTtag, displayRtag, rid, recMeta);
+				return;
+			}
+
 			if (callLogSeen.has(logKey) && (nowMs - callLogSeen.get(logKey)) <= ttlMs)
 				return;
 			callLogSeen.set(logKey, nowMs);
-
-			displayRtag = (rtag !== "") ? rtag : "ID: " + rid;
-			displayTtag = (tgtag !== "") ? tgtag : "Talkgroup " + tgid;
 			
-			if (slot == null)
-				slot = "-";
-			
-			displayReceiver = freq + " &nbsp;&nbsp;<font color=#aaa>" + rcvr + ": " + rcvrtag + "</font> &nbsp;&nbsp;S" + slot + "<font color=#aaa> &nbsp;&nbsp;P" + prio;			
+			const displayReceiver = freq + " &nbsp;&nbsp;<font color=#aaa>" + rcvr + ": " + rcvrtag + "</font> &nbsp;&nbsp;S" + slot + "<font color=#aaa> &nbsp;&nbsp;P" + prio;			
 			
 			const newRow = document.createElement("tr");
+			newRow.dataset.voiceLogKey = logKey;
+			newRow.dataset.voiceLastSeen = String(nowMs);
+			newRow.dataset.voiceRid = String(rid || 0);
+			newRow.dataset.recChannel = String(rcvr);
+			newRow.dataset.recTgid = String(tgid || "");
+			newRow.dataset.recFreq = String(freqHz || "");
+			newRow.dataset.recTime = String(Math.round((Number(log.time) || 0) * 1000));
 			newRow.innerHTML = `
 				<td>${time}</td>
 				<td>${sysid}</td>
@@ -1663,8 +1734,19 @@ function call_log(d) {
 				<td style="text-align: left;">${displayTtag}</td>
 				<td style="text-align: left;">${displayRtag}</td>
 			`;
+			prepare_call_history_recording_row(newRow);
+			schedule_recording_status_check(newRow);
+			find_audio_recording_for_row(newRow).then(function(rec) {
+				if (!rec)
+					return;
+				update_recording_meta_from_log(rec, recMeta);
+				attach_recording_to_row(newRow, rec);
+			});
 			
 			tableBody.insertBefore(newRow, tableBody.firstChild);
+			while (tableBody.rows.length > (Number(MAX_HISTORY_ROWS) || 200)) {
+				tableBody.deleteRow(tableBody.rows.length - 1);
+			}
 			
 		});
 	
@@ -1694,7 +1776,9 @@ function handle_response(dl) {
         terminal_config: term_config,
         plot: plot,
         full_config: full_config,
+        trunk_site: trunk_site,
         scan_group: scan_group,
+        auto_center: auto_center,
         error: op25_error,
         ws_instances: ws_instances
     };
@@ -1837,7 +1921,7 @@ function f_cap_button(command) {
 
 function f_tune_button(command) {
 
-	let step = 0;
+	let _tune = 0;
 	
 	switch (command) {
 	  case "ld": // large down
@@ -1862,6 +1946,38 @@ function f_tune_button(command) {
     }
     else {
         send_command('adj_tune', _tune, Number(channel_list[channel_index]));
+    }
+}
+
+function set_auto_center_button(label, title) {
+    const btn = document.getElementById('autoCenter');
+    if (!btn) return;
+    btn.value = label;
+    if (title) btn.title = title;
+    if (autoCenterResetTimer) clearTimeout(autoCenterResetTimer);
+    autoCenterResetTimer = setTimeout(() => {
+        btn.value = "CENTER";
+        btn.title = "Center nearest spectrum peak";
+    }, 1600);
+}
+
+function f_center_button() {
+    const msgq = channel_list.length == 0 ? 0 : Number(channel_list[channel_index]);
+    set_auto_center_button("CENTER", "Centering from spectrum...");
+    send_command('auto_center', 25000, msgq);
+}
+
+function auto_center(d) {
+    const errorEl = document.getElementById('errorVal');
+    if (d.status === "ok") {
+        const applied = Math.round(Number(d.applied_hz || 0));
+        const snr = Number(d.snr_db || 0).toFixed(1);
+        set_auto_center_button("OK", `Applied ${applied} Hz, SNR ${snr} dB`);
+        if (errorEl) errorEl.title = `Auto center applied ${applied} Hz; fine tune ${d.fine_tune || 0} Hz`;
+    } else if (d.status === "warming") {
+        set_auto_center_button("WARM", d.message || "Spectrum warming");
+    } else {
+        set_auto_center_button("NO PEAK", d.error || "Auto center failed");
     }
 }
 
@@ -1949,6 +2065,73 @@ function loadScanGroupsFromConfig(config) {
     row.style.display = "";
 }
 
+function loadTrunkSitesFromConfig(config) {
+    const row = document.getElementById("trunkSiteRow");
+    const select = document.getElementById("trunkSiteSelect");
+    const status = document.getElementById("trunkSiteStatus");
+    if (!row || !select || !status) return;
+
+    const chans = config?.trunking?.chans || [];
+    let chan = null;
+    if (c_system != null) {
+        chan = chans.find(c => c.sysname === c_system);
+    }
+    if (!chan && chans.length > 0) {
+        chan = chans[0];
+    }
+
+    trunkSites = chan?.trunk_sites || [];
+    activeTrunkSite = chan?.active_trunk_site ?? null;
+    if (!trunkSites.length) {
+        row.style.display = "none";
+        return;
+    }
+
+    select.innerHTML = "";
+    trunkSites.forEach(site => {
+        const opt = document.createElement("option");
+        opt.value = String(site.id ?? site.label ?? site.control_channel_list ?? "");
+        opt.textContent = site.label || `Trunk ${opt.value}`;
+        opt.title = site.control_channel_list || "";
+        select.appendChild(opt);
+    });
+
+    if (activeTrunkSite !== null) {
+        select.value = String(activeTrunkSite);
+    }
+
+    const current = trunkSites.find(site => String(site.id) === String(activeTrunkSite));
+    status.textContent = current ? `Active: ${current.label}` : "Active: -";
+    status.title = current?.control_channel_list || "";
+    row.style.display = "";
+}
+
+function apply_trunk_site() {
+    const select = document.getElementById("trunkSiteSelect");
+    const status = document.getElementById("trunkSiteStatus");
+    if (!select || select.value === "") return;
+
+    activeTrunkSite = select.value;
+    if (status) status.textContent = "Tuning...";
+
+    const msgq = channel_list.length == 0 ? 0 : Number(channel_list[channel_index]);
+    send_command("set_trunk_site", activeTrunkSite, msgq);
+}
+
+function trunk_site(d) {
+    activeTrunkSite = d.active_trunk_site;
+    const select = document.getElementById("trunkSiteSelect");
+    const status = document.getElementById("trunkSiteStatus");
+    if (select && activeTrunkSite !== undefined) {
+        select.value = String(activeTrunkSite);
+    }
+    if (status) {
+        const label = d.active_trunk_site_label || activeTrunkSite || "-";
+        status.textContent = `Active: ${label}`;
+        status.title = d.control_channel_list || "";
+    }
+}
+
 function apply_scan_group() {
     const select = document.getElementById("scanGroupSelect");
     const status = document.getElementById("scanGroupStatus");
@@ -1976,9 +2159,11 @@ function scan_group(d) {
 }
 
 function op25_error(d) {
-    const status = document.getElementById("scanGroupStatus");
-    if (status && d.error) {
-        status.textContent = d.error;
+    const scanStatus = document.getElementById("scanGroupStatus");
+    const trunkStatus = document.getElementById("trunkSiteStatus");
+    if (d.error) {
+        if (scanStatus) scanStatus.textContent = d.error;
+        if (trunkStatus && String(d.error).toLowerCase().includes("trunk")) trunkStatus.textContent = d.error;
     }
     console.error("OP25 error:", d);
 }
@@ -2512,7 +2697,7 @@ function loadSettingsFromLocalStorage() {
 	const plotWidth = localStorage.getItem("plotWidth") || "300";
 	const smartColorsToggle = localStorage.getItem("smartColorsToggle");
 	const adjacentSites = localStorage.getItem("adjacentSitesToggle");
-	const callHistorySource = localStorage.getItem("callHistorySource") || "frequency";
+	const callHistorySource = localStorage.getItem("callHistorySource") || "voice";
 	const radioIdFreqTable = localStorage.getItem("radioIdFreqTable");
 	const channelsTableToggle = localStorage.getItem("channelsTableToggle");
 	const showBandPlan = localStorage.getItem("showBandPlan");
@@ -2688,9 +2873,619 @@ function ws_instances(instances) {
     });
 }
 
+function audio_recording_db() {
+    if (audioRecordingDbDisabled || !window.indexedDB)
+        return Promise.reject(new Error("IndexedDB is not available"));
+    if (audioRecordingDbPromise)
+        return audioRecordingDbPromise;
+
+    audioRecordingDbPromise = new Promise(function(resolve, reject) {
+        var request = indexedDB.open(AUDIO_RECORDING_DB_NAME, AUDIO_RECORDING_DB_VERSION);
+
+        request.onupgradeneeded = function(event) {
+            var db = event.target.result;
+            if (!db.objectStoreNames.contains("calls")) {
+                var calls = db.createObjectStore("calls", { keyPath: "recKey" });
+                calls.createIndex("by_startedAt", "startedAt", { unique: false });
+                calls.createIndex("by_channel", "channel", { unique: false });
+                calls.createIndex("by_tgid", "tgid", { unique: false });
+            }
+            if (!db.objectStoreNames.contains("chunks")) {
+                var chunks = db.createObjectStore("chunks", { keyPath: "id" });
+                chunks.createIndex("by_recKey", "recKey", { unique: false });
+            }
+        };
+
+        request.onsuccess = function(event) {
+            resolve(event.target.result);
+        };
+
+        request.onerror = function(event) {
+            audioRecordingDbDisabled = true;
+            reject(event.target.error || new Error("IndexedDB open failed"));
+        };
+    });
+
+    return audioRecordingDbPromise;
+}
+
+function audio_db_put(storeName, value) {
+    if (audioRecordingDbDisabled)
+        return Promise.resolve(false);
+
+    return audio_recording_db().then(function(db) {
+        return new Promise(function(resolve, reject) {
+            var tx = db.transaction(storeName, "readwrite");
+            tx.objectStore(storeName).put(value);
+            tx.oncomplete = function() { resolve(true); };
+            tx.onerror = function(event) { reject(event.target.error); };
+            tx.onabort = function(event) { reject(event.target.error); };
+        });
+    }).catch(function(err) {
+        console.log("Call audio recording store failed:", err && (err.stack || err));
+        return false;
+    });
+}
+
+function audio_db_get(storeName, key) {
+    if (audioRecordingDbDisabled)
+        return Promise.resolve(null);
+
+    return audio_recording_db().then(function(db) {
+        return new Promise(function(resolve, reject) {
+            var tx = db.transaction(storeName, "readonly");
+            var request = tx.objectStore(storeName).get(key);
+            request.onsuccess = function(event) { resolve(event.target.result || null); };
+            request.onerror = function(event) { reject(event.target.error); };
+        });
+    }).catch(function(err) {
+        console.log("Call audio recording read failed:", err && (err.stack || err));
+        return null;
+    });
+}
+
+function audio_db_get_all(storeName) {
+    if (audioRecordingDbDisabled)
+        return Promise.resolve([]);
+
+    return audio_recording_db().then(function(db) {
+        return new Promise(function(resolve, reject) {
+            var tx = db.transaction(storeName, "readonly");
+            var request = tx.objectStore(storeName).getAll();
+            request.onsuccess = function(event) { resolve(event.target.result || []); };
+            request.onerror = function(event) { reject(event.target.error); };
+        });
+    }).catch(function(err) {
+        console.log("Call audio recording list failed:", err && (err.stack || err));
+        return [];
+    });
+}
+
+function audio_db_get_all_from_index(storeName, indexName, key) {
+    if (audioRecordingDbDisabled)
+        return Promise.resolve([]);
+
+    return audio_recording_db().then(function(db) {
+        return new Promise(function(resolve, reject) {
+            var tx = db.transaction(storeName, "readonly");
+            var index = tx.objectStore(storeName).index(indexName);
+            var request = index.getAll(IDBKeyRange.only(key));
+            request.onsuccess = function(event) { resolve(event.target.result || []); };
+            request.onerror = function(event) { reject(event.target.error); };
+        });
+    }).catch(function(err) {
+        console.log("Call audio recording indexed read failed:", err && (err.stack || err));
+        return [];
+    });
+}
+
+function clean_audio_recording_meta(rec) {
+    return {
+        recKey: rec.recKey,
+        channel: String(rec.channel),
+        channelName: rec.channelName || "",
+        system: rec.system || "",
+        sysid: rec.sysid || "",
+        tgid: Number(rec.tgid) || 0,
+        tag: rec.tag || "",
+        rid: Number(rec.rid) || 0,
+        rtag: rec.rtag || "",
+        freq: Number(rec.freq) || 0,
+        slot: rec.slot == null ? "" : String(rec.slot),
+        prio: rec.prio == null ? "" : String(rec.prio),
+        startedAt: Number(rec.startedAt) || Date.now(),
+        endedAt: Number(rec.endedAt) || Number(rec.startedAt) || Date.now(),
+        sampleRate: Number(rec.sampleRate) || WS_AUDIO_SAMPLE_RATE,
+        chunks: Number(rec.chunks) || 0,
+        samples: Number(rec.samples) || 0
+    };
+}
+
+function audio_recording_freq_hz(freq) {
+    var n = Number(freq);
+    if (!isFinite(n) || n <= 0)
+        return 0;
+    return Math.round(n > 1000000 ? n : n * 1000000);
+}
+
+function audio_recording_key(channel, tgid, freq, startedAt) {
+    return "ch" + String(channel) + "-tg" + String(tgid) + "-f" + String(freq) + "-t" + String(startedAt);
+}
+
+function audio_recording_escape_html(value) {
+    var div = document.createElement("div");
+    div.textContent = value == null ? "" : String(value);
+    return div.innerHTML;
+}
+
+function audio_recording_candidate(entry) {
+    if (!entry)
+        return null;
+
+    var tgid = entry.current_tgid;
+    if (tgid === null || tgid === undefined || tgid === "")
+        tgid = entry.tgid;
+
+    var numericTgid = Number(tgid);
+    if (!isFinite(numericTgid) || numericTgid <= 0)
+        return null;
+
+    var tag = entry.tag || "";
+    if (String(tag).toLowerCase().indexOf("control channel") >= 0)
+        return null;
+
+    var freq = audio_recording_freq_hz(entry.freq);
+    if (!freq)
+        return null;
+
+    return {
+        tgid: numericTgid,
+        tag: tag || ("Talkgroup " + numericTgid),
+        rid: Number(entry.srcaddr) || 0,
+        rtag: entry.srctag || "",
+        freq: freq,
+        slot: entry.tdma == null ? "" : String(entry.tdma),
+        signature: numericTgid + "|" + freq + "|" + (entry.tdma == null ? "" : String(entry.tdma))
+    };
+}
+
+function start_audio_recording(channel, entry, candidate) {
+    var ch = String(channel);
+    var startedAt = Date.now();
+    var rec = {
+        recKey: audio_recording_key(ch, candidate.tgid, candidate.freq, startedAt),
+        channel: ch,
+        channelName: entry.name || "",
+        system: entry.system || "",
+        sysid: "",
+        tgid: candidate.tgid,
+        tag: candidate.tag,
+        rid: candidate.rid,
+        rtag: candidate.rtag,
+        freq: candidate.freq,
+        slot: candidate.slot,
+        prio: "",
+        startedAt: startedAt,
+        endedAt: startedAt,
+        sampleRate: WS_AUDIO_SAMPLE_RATE,
+        chunks: 0,
+        samples: 0,
+        signature: candidate.signature
+    };
+
+    activeAudioRecordings[ch] = rec;
+    audio_db_put("calls", clean_audio_recording_meta(rec));
+
+    var prebuffer = audioRecordingPrebuffers[ch];
+    if (prebuffer && prebuffer.chunks.length > 0) {
+        prebuffer.chunks.forEach(function(buffer) {
+            append_audio_recording_buffer(rec, buffer);
+        });
+        delete audioRecordingPrebuffers[ch];
+    }
+
+    mark_call_rows_recorded(rec);
+}
+
+function finalize_audio_recording(channel) {
+    var ch = String(channel);
+    var rec = activeAudioRecordings[ch];
+    if (!rec)
+        return;
+
+    rec.endedAt = Date.now();
+    audio_db_put("calls", clean_audio_recording_meta(rec));
+    mark_call_rows_recorded(rec);
+    delete activeAudioRecordings[ch];
+}
+
+function append_audio_prebuffer(channel, buffer) {
+    var ch = String(channel);
+    if (!audioRecordingPrebuffers[ch])
+        audioRecordingPrebuffers[ch] = { chunks: [], bytes: 0 };
+
+    var data = buffer.slice(0);
+    var prebuffer = audioRecordingPrebuffers[ch];
+    prebuffer.chunks.push(data);
+    prebuffer.bytes += data.byteLength;
+
+    while (prebuffer.bytes > AUDIO_RECORDING_PREBUFFER_BYTES && prebuffer.chunks.length > 0) {
+        var old = prebuffer.chunks.shift();
+        prebuffer.bytes -= old.byteLength;
+    }
+}
+
+function append_audio_recording_buffer(rec, buffer) {
+    if (!rec || !buffer || buffer.byteLength === 0)
+        return;
+
+    var data = buffer.slice(0);
+    var seq = Number(rec.chunks) || 0;
+    rec.chunks = seq + 1;
+    rec.samples = (Number(rec.samples) || 0) + (data.byteLength / 2);
+    rec.endedAt = Date.now();
+
+    audio_db_put("chunks", {
+        id: rec.recKey + ":" + String(seq).padStart(8, "0"),
+        recKey: rec.recKey,
+        seq: seq,
+        samples: data.byteLength / 2,
+        data: data
+    });
+
+    if (seq === 0 || (rec.chunks % 10) === 0)
+        audio_db_put("calls", clean_audio_recording_meta(rec));
+
+    mark_call_rows_recorded(rec);
+}
+
+function record_audio_chunk(channel, buffer) {
+    var ch = String(channel);
+    var rec = activeAudioRecordings[ch];
+    if (!rec) {
+        append_audio_prebuffer(ch, buffer);
+        return;
+    }
+
+    append_audio_recording_buffer(rec, buffer);
+}
+
+function track_audio_recordings(d) {
+    if (!d || !Array.isArray(d.channels))
+        return;
+
+    var seen = {};
+    d.channels.forEach(function(channel) {
+        var ch = String(channel);
+        var entry = d[channel];
+        var candidate = audio_recording_candidate(entry);
+        seen[ch] = true;
+
+        if (!candidate) {
+            finalize_audio_recording(ch);
+            return;
+        }
+
+        var rec = activeAudioRecordings[ch];
+        if (!rec || rec.signature !== candidate.signature) {
+            finalize_audio_recording(ch);
+            start_audio_recording(ch, entry, candidate);
+            return;
+        }
+
+        rec.tag = candidate.tag || rec.tag;
+        rec.rid = candidate.rid || rec.rid;
+        rec.rtag = candidate.rtag || rec.rtag;
+        rec.endedAt = Date.now();
+    });
+
+    Object.keys(activeAudioRecordings).forEach(function(ch) {
+        if (!seen[ch])
+            finalize_audio_recording(ch);
+    });
+}
+
+function recording_time_string(ms) {
+    var dateObj = new Date(Number(ms) || Date.now());
+    var hh = String(dateObj.getHours()).padStart(2, '0');
+    var mm = String(dateObj.getMinutes()).padStart(2, '0');
+    var ss = String(dateObj.getSeconds()).padStart(2, '0');
+    return hh + ":" + mm + ":" + ss;
+}
+
+function recording_freq_string(freq) {
+    var hz = audio_recording_freq_hz(freq);
+    return hz ? (hz / 1000000.0).toFixed(6) : "-";
+}
+
+function prepare_call_history_recording_row(row) {
+    if (!row || row.dataset.recHandler === "1")
+        return;
+
+    row.dataset.recHandler = "1";
+    row.classList.add("call-recording-row");
+    row.title = row.dataset.recKey ? "Click to replay recorded audio" : "Click to replay audio when the recording is ready";
+    row.addEventListener("click", function() {
+        replay_call_recording_from_row(row);
+    });
+}
+
+function attach_recording_to_row(row, rec) {
+    if (!row || !rec)
+        return;
+
+    row.dataset.recKey = rec.recKey;
+    row.classList.add("call-recording-ready");
+    row.classList.remove("call-recording-missing");
+    row.title = "Click to replay recorded audio";
+}
+
+function schedule_recording_status_check(row) {
+    if (!row)
+        return;
+
+    setTimeout(function() {
+        if (!row.isConnected || row.dataset.recKey)
+            return;
+
+        find_audio_recording_for_row(row).then(function(rec) {
+            if (rec && Number(rec.chunks || 0) > 0) {
+                attach_recording_to_row(row, rec);
+                return;
+            }
+
+            if (!row.dataset.recKey) {
+                row.classList.add("call-recording-missing");
+                row.title = "No browser audio was captured for this grant";
+            }
+        });
+    }, 4500);
+}
+
+function update_recording_meta_from_log(rec, meta) {
+    if (!rec || !meta)
+        return;
+
+    rec.sysid = meta.sysid || rec.sysid || "";
+    rec.tag = meta.tag || rec.tag || "";
+    rec.rid = Number(meta.rid) || rec.rid || 0;
+    rec.rtag = meta.rtag || rec.rtag || "";
+    rec.slot = meta.slot == null ? rec.slot : String(meta.slot);
+    rec.prio = meta.prio == null ? rec.prio : String(meta.prio);
+    audio_db_put("calls", clean_audio_recording_meta(rec));
+}
+
+function mark_call_rows_recorded(rec) {
+    var rows = document.querySelectorAll("#callHistoryBody tr.call-recording-row");
+    rows.forEach(function(row) {
+        if (row.dataset.recKey)
+            return;
+        if (String(row.dataset.recChannel || "") !== String(rec.channel))
+            return;
+        if (Number(row.dataset.recTgid || 0) !== Number(rec.tgid))
+            return;
+        var rowFreq = Number(row.dataset.recFreq || 0);
+        if (rowFreq && rec.freq && Math.abs(rowFreq - rec.freq) > 25000)
+            return;
+        var rowTime = Number(row.dataset.recTime || 0);
+        if (rowTime) {
+            var recStart = Number(rec.startedAt) || 0;
+            var recEnd = Number(rec.endedAt) || recStart;
+            if (rowTime < recStart - AUDIO_RECORDING_MATCH_WINDOW_MS || rowTime > recEnd + AUDIO_RECORDING_MATCH_WINDOW_MS)
+                return;
+        }
+        attach_recording_to_row(row, rec);
+    });
+}
+
+function find_audio_recording_for_row(row) {
+    if (!row)
+        return Promise.resolve(null);
+    if (row.dataset.recKey)
+        return audio_db_get("calls", row.dataset.recKey);
+
+    var wantChannel = String(row.dataset.recChannel || "");
+    var wantTgid = Number(row.dataset.recTgid || 0);
+    var wantFreq = Number(row.dataset.recFreq || 0);
+    var wantTime = Number(row.dataset.recTime || 0);
+
+    return audio_db_get_all("calls").then(function(calls) {
+        var best = null;
+        var bestScore = Infinity;
+
+        calls.forEach(function(rec) {
+            if (wantChannel && String(rec.channel) !== wantChannel)
+                return;
+            if (wantTgid && Number(rec.tgid) !== wantTgid)
+                return;
+            if (wantFreq && rec.freq && Math.abs(wantFreq - Number(rec.freq)) > 25000)
+                return;
+
+            var recStart = Number(rec.startedAt) || 0;
+            var recEnd = Number(rec.endedAt) || recStart;
+            var timeScore = 0;
+            if (wantTime) {
+                if (wantTime >= recStart && wantTime <= recEnd + AUDIO_RECORDING_MATCH_WINDOW_MS)
+                    timeScore = 0;
+                else
+                    timeScore = Math.min(Math.abs(wantTime - recStart), Math.abs(wantTime - recEnd));
+
+                if (timeScore > AUDIO_RECORDING_MATCH_WINDOW_MS)
+                    return;
+            }
+
+            var freqScore = wantFreq && rec.freq ? Math.abs(wantFreq - Number(rec.freq)) / 1000 : 0;
+            var score = timeScore + freqScore;
+            if (score < bestScore) {
+                best = rec;
+                bestScore = score;
+            }
+        });
+
+        return best;
+    });
+}
+
+function get_audio_recording_chunks(recKey) {
+    return audio_db_get_all_from_index("chunks", "by_recKey", recKey).then(function(chunks) {
+        return chunks
+            .filter(function(chunk) { return chunk.recKey === recKey; })
+            .sort(function(a, b) { return Number(a.seq) - Number(b.seq); });
+    });
+}
+
+function replay_call_recording_from_row(row) {
+    prepare_call_history_recording_row(row);
+
+    find_audio_recording_for_row(row).then(function(rec) {
+        if (!rec) {
+            row.classList.add("call-recording-missing");
+            row.title = "No recording found for this call yet";
+            return null;
+        }
+
+        attach_recording_to_row(row, rec);
+        return get_audio_recording_chunks(rec.recKey).then(function(chunks) {
+            if (!chunks || chunks.length === 0) {
+                row.classList.add("call-recording-missing");
+                row.title = "Recording exists, but no audio chunks were saved";
+                return;
+            }
+
+            var totalSamples = 0;
+            chunks.forEach(function(chunk) {
+                totalSamples += chunk.data.byteLength / 2;
+            });
+            if (totalSamples <= 0)
+                return;
+
+            var pcm = new Int16Array(totalSamples);
+            var offset = 0;
+            chunks.forEach(function(chunk) {
+                var samples = new Int16Array(chunk.data);
+                pcm.set(samples, offset);
+                offset += samples.length;
+            });
+
+            var ctx = ensure_audio_context();
+            var buffer = ctx.createBuffer(1, pcm.length, Number(rec.sampleRate) || WS_AUDIO_SAMPLE_RATE);
+            var out = buffer.getChannelData(0);
+            for (var i = 0; i < pcm.length; i++)
+                out[i] = pcm[i] / 32768.0;
+
+            if (activeReplaySource) {
+                try { activeReplaySource.stop(); } catch(e) {}
+            }
+
+            var source = ctx.createBufferSource();
+            source.buffer = buffer;
+            source.connect(ctx.destination);
+            activeReplaySource = source;
+            row.classList.add("call-recording-playing");
+            source.onended = function() {
+                if (activeReplaySource === source)
+                    activeReplaySource = null;
+                row.classList.remove("call-recording-playing");
+            };
+            source.start();
+        });
+    }).catch(function(err) {
+        console.log("Call audio replay failed:", err && (err.stack || err));
+        row.classList.add("call-recording-missing");
+        row.title = "Could not replay this recording";
+    });
+}
+
+function row_with_recording_key_exists(recKey) {
+    var rows = document.querySelectorAll("#callHistoryBody tr");
+    for (var i = 0; i < rows.length; i++) {
+        if (rows[i].dataset.recKey === recKey)
+            return true;
+    }
+    return false;
+}
+
+function add_recorded_call_row(rec, prepend) {
+    var tableBody = document.getElementById("callHistoryBody");
+    if (!tableBody || !rec || row_with_recording_key_exists(rec.recKey))
+        return null;
+
+    var time = recording_time_string(rec.startedAt);
+    var sysid = rec.sysid || "-";
+    var freq = recording_freq_string(rec.freq);
+    var tag = rec.tag || ("Talkgroup " + rec.tgid);
+    var source = rec.rtag ? rec.rtag : (rec.rid ? "ID: " + rec.rid : "-");
+    var receiver = freq + " &nbsp;&nbsp;<font color=#aaa>" +
+        audio_recording_escape_html(rec.channel || "-") + ": " +
+        audio_recording_escape_html(rec.channelName || "recorded") + "</font>";
+
+    var row = document.createElement("tr");
+    row.dataset.recKey = rec.recKey;
+    row.dataset.recChannel = String(rec.channel || "");
+    row.dataset.recTgid = String(rec.tgid || "");
+    row.dataset.recFreq = String(rec.freq || "");
+    row.dataset.recTime = String(rec.startedAt || "");
+    row.innerHTML =
+        "<td>" + audio_recording_escape_html(time) + "</td>" +
+        "<td>" + audio_recording_escape_html(sysid) + "</td>" +
+        "<td>" + receiver + "</td>" +
+        "<td>" + audio_recording_escape_html(rec.tgid || "-") + "</td>" +
+        "<td style=\"text-align: left;\">" + audio_recording_escape_html(tag) + "</td>" +
+        "<td style=\"text-align: left;\">" + audio_recording_escape_html(source) + "</td>";
+
+    prepare_call_history_recording_row(row);
+    attach_recording_to_row(row, rec);
+
+    if (prepend)
+        tableBody.insertBefore(row, tableBody.firstChild);
+    else
+        tableBody.appendChild(row);
+
+    return row;
+}
+
+function restore_recorded_call_rows() {
+    var configuredSourceEl = document.getElementById("callHistorySource");
+    if (configuredSourceEl && configuredSourceEl.value !== "voice")
+        return;
+
+    audio_db_get_all("calls").then(function(calls) {
+        if (!calls || calls.length === 0)
+            return;
+
+        var titleTh = document.getElementById("callHistoryTableTitle");
+        if (titleTh)
+            titleTh.innerText = "Call History - Voice Grants";
+
+        calls
+            .filter(function(rec) { return rec.chunks > 0; })
+            .sort(function(a, b) { return Number(b.startedAt) - Number(a.startedAt); })
+            .slice(0, Number(MAX_HISTORY_ROWS) || 200)
+            .forEach(function(rec) { add_recorded_call_row(rec, false); });
+
+        applySmartColorsToCallHistory();
+    });
+}
+
+function ensure_audio_context() {
+    if (!audioCtx)
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: WS_AUDIO_SAMPLE_RATE });
+    if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(function(err) {
+            console.log("AudioContext resume failed:", err);
+        });
+    }
+    return audioCtx;
+}
+
 function audio_play(channel) {
     var state = audioChannels[channel];
     if (!audioCtx || state.muted || state.queue.length === 0) return;
+    if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(function(err) {
+            console.log("AudioContext resume failed:", err);
+        });
+    }
     if (state.nextPlayTime < audioCtx.currentTime)
         state.nextPlayTime = audioCtx.currentTime;
     while (state.queue.length > 0) {
@@ -2708,8 +3503,7 @@ function audio_play(channel) {
 }
 
 function audio_toggle(channel) {
-    if (!audioCtx)
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: WS_AUDIO_SAMPLE_RATE });
+    ensure_audio_context();
     if (!(channel in audioChannels))
         audioChannels[channel] = { queue: [], nextPlayTime: 0, muted: true };
     var state = audioChannels[channel];
@@ -2720,6 +3514,7 @@ function audio_toggle(channel) {
     }
     channel_status();
     if (lastChannelData) channel_table(lastChannelData);
+    audio_play(channel);
 }
 
 function ws_connect(channel) {
@@ -2753,10 +3548,18 @@ function ws_connect(channel) {
             if (msg.cmd === 'audio_drain' || msg.cmd === 'audio_drop') {
                 state.queue = [];
                 state.nextPlayTime = 0;
+                finalize_audio_recording(channel);
             }
-        } else if (!state.muted && audioCtx) {
-            state.queue.push(new Int16Array(event.data));
-            audio_play(channel);
+        } else {
+            record_audio_chunk(channel, event.data);
+            if (!state.muted) {
+                state.queue.push(new Int16Array(event.data.slice(0)));
+                while (state.queue.length > 50) {
+                    state.queue.shift();
+                    state.nextPlayTime = 0;
+                }
+                if (audioCtx) audio_play(channel);
+            }
         }
     };
 
@@ -2774,6 +3577,7 @@ function full_config(config) {
 
 	var sa = config['trunking'] ? config['trunking']['chans'] : [];
 	site_alias = buildSiteAliases(sa);
+	loadTrunkSitesFromConfig(config);
 	loadScanGroupsFromConfig(config);
 
     // some payloads are sending over full_config when it's not requested (plots) and not needed.

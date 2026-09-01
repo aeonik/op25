@@ -19,9 +19,11 @@
 
 import sys
 import os
+import shutil
 import time
 import subprocess
 import json
+import threading
 
 from gnuradio import gr, eng_notation
 from gnuradio import blocks, audio
@@ -35,7 +37,7 @@ _def_debug = 0
 _def_sps = 5
 _def_sps_mult = 2
 
-GNUPLOT = '/usr/bin/gnuplot'
+GNUPLOT = os.environ.get('GNUPLOT') or shutil.which('gnuplot') or '/usr/bin/gnuplot'
 
 Y_AVG    = 0.03
 FFT_AVG  = 0.05
@@ -55,6 +57,10 @@ class wrap_gp(object):
         self.ffts = ()
         self.freqs = ()
         self.avg_pwr = np.zeros(FFT_BINS)
+        self.last_fft_freqs = None
+        self.last_fft_pwr = None
+        self.last_fft_time = 0.0
+        self.fft_lock = threading.Lock()
         self.min_y = -100.0
         self.buf = []
         self.plot_count = 0
@@ -172,6 +178,10 @@ class wrap_gp(object):
                 plots.append('"-" with lines')
                 if min(self.avg_pwr) == 0: # plot is broken, probably because source device was missing
                     return consumed
+                with self.fft_lock:
+                    self.last_fft_freqs = np.array(self.freqs, copy=True)
+                    self.last_fft_pwr = np.array(self.avg_pwr, copy=True)
+                    self.last_fft_time = time.time()
                 min_y = 20 * np.log10(min(self.avg_pwr))
                 self.min_y = ((1.0 - Y_AVG) * self.min_y) + (Y_AVG * min_y) 
         self.buf = []
@@ -257,6 +267,65 @@ class wrap_gp(object):
     def set_width(self, w):
         self.width = w
 
+    def get_power_center(self, target_freq, search_hz=25000, min_snr_db=6.0, max_age=5.0):
+        with self.fft_lock:
+            if self.last_fft_freqs is None or self.last_fft_pwr is None:
+                return {'ok': False, 'error': 'spectrum data not ready'}
+            freqs = np.array(self.last_fft_freqs, copy=True)
+            pwr = np.array(self.last_fft_pwr, copy=True)
+            age = time.time() - self.last_fft_time
+
+        if age > max_age:
+            return {'ok': False, 'error': 'spectrum data is stale', 'age': age}
+
+        target_freq = float(target_freq)
+        search_hz = abs(float(search_hz))
+        if self.center_freq and self.width:
+            freqs_hz = freqs * 1e6
+        else:
+            freqs_hz = freqs
+
+        valid_all = np.isfinite(freqs_hz) & np.isfinite(pwr) & (pwr > 0)
+        if np.count_nonzero(valid_all) < 3:
+            return {'ok': False, 'error': 'spectrum data not ready'}
+
+        all_db = 20.0 * np.log10(pwr[valid_all])
+        noise_db = float(np.percentile(all_db, 35))
+
+        valid = valid_all & (np.abs(freqs_hz - target_freq) <= search_hz)
+        if np.count_nonzero(valid) < 3:
+            return {'ok': False, 'error': 'no spectrum bins near target'}
+
+        local_freqs = freqs_hz[valid]
+        local_pwr = pwr[valid]
+        local_db = 20.0 * np.log10(local_pwr)
+        peak_idx = int(np.argmax(local_db))
+        peak_db = float(local_db[peak_idx])
+        snr_db = peak_db - noise_db
+        if snr_db < min_snr_db:
+            return {'ok': False, 'error': 'no clear peak near target', 'snr_db': snr_db}
+
+        threshold_db = max(noise_db + min_snr_db, peak_db - 18.0)
+        active = local_db >= threshold_db
+        if np.count_nonzero(active) < 2:
+            active[peak_idx] = True
+
+        noise_lin = 10.0 ** (noise_db / 20.0)
+        weights = np.maximum(local_pwr[active] - noise_lin, 0.0)
+        if float(np.sum(weights)) <= 0.0:
+            weights = local_pwr[active]
+
+        center_hz = float(np.average(local_freqs[active], weights=weights))
+        return {'ok': True,
+                'center_hz': center_hz,
+                'offset_hz': center_hz - target_freq,
+                'target_hz': target_freq,
+                'peak_hz': float(local_freqs[peak_idx]),
+                'peak_db': peak_db,
+                'noise_db': noise_db,
+                'snr_db': snr_db,
+                'bins': int(np.count_nonzero(active))}
+
 class eye_sink_f(gr.sync_block):
     """
     """
@@ -334,6 +403,9 @@ class fft_sink_c(gr.sync_block):
 
     def set_width(self, w):
         self.gnuplot.set_width(w)
+
+    def get_power_center(self, target_freq, search_hz=25000):
+        return self.gnuplot.get_power_center(target_freq, search_hz=search_hz)
 
 class mixer_sink_c(gr.sync_block):
     """

@@ -262,7 +262,7 @@ class rx_ctl(object):
                 if self.debug >= 10:
                     sys.stderr.write("%s [%s] needs control channel receiver\n" % (log_ts.get(), p25_sysname))
                 for rx in self.systems[p25_sysname]['receivers']:
-                    if rx.tuner_idle:
+                    if rx.tuner_idle and rx.can_monitor_control():
                         if self.debug >= 10:
                             sys.stderr.write("%s [%s] attempt to assign control channel receiver[%d]\n" % (log_ts.get(), p25_sysname, rx.msgq_id))
                         rx.tune_cc(p25_system.get_cc(rx.msgq_id))
@@ -304,6 +304,36 @@ class rx_ctl(object):
                 'active_scan_group': p25_sys.active_scan_group,
                 'active_scan_group_label': p25_sys.active_scan_group_label,
                 'whitelist_count': 0 if p25_sys.whitelist is None else len(p25_sys.whitelist)}
+
+    def set_trunk_site(self, trunk_site_id, msgq_id):
+        if msgq_id in self.receivers:
+            sysname = self.receivers[msgq_id]['sysname']
+        elif len(self.systems) == 1:
+            sysname = next(iter(self.systems.keys()))
+        else:
+            return {'json_type': 'error', 'error': 'trunk/site target receiver not found'}
+
+        p25_sys = self.systems[sysname]['system']
+        trunk_site = p25_sys.set_trunk_site(trunk_site_id)
+        if trunk_site is None:
+            return {'json_type': 'error', 'error': 'trunk/site not found', 'trunk_site': trunk_site_id}
+
+        curr_time = time.time()
+        for rx in self.systems[sysname]['receivers']:
+            rx.hold_mode = False
+            rx.hold_tgid = None
+            rx.hold_until = curr_time
+            if rx.current_tgid is not None:
+                rx.expire_talkgroup(reason='trunk site', auto_hold=False)
+            if not rx.tuner_idle:
+                rx.idle_rx()
+
+        self.check_cc_assignments()
+        return {'json_type': 'trunk_site',
+                'system': sysname,
+                'active_trunk_site': p25_sys.active_trunk_site,
+                'active_trunk_site_label': p25_sys.active_trunk_site_label,
+                'control_channel_list': p25_sys.get_cc_list_string()}
 
     def to_json(self):
         d = {'json_type': 'trunk_update'}
@@ -409,6 +439,8 @@ class p25_system(object):
         self.whitelist = None
         self.active_scan_group = from_dict(self.config, 'active_scan_group', '')
         self.active_scan_group_label = ''
+        self.active_trunk_site = from_dict(self.config, 'active_trunk_site', '')
+        self.active_trunk_site_label = ''
         self.crypt_behavior = 1
         self.crypt_keys = {}
         self.cc_rate = 4800
@@ -471,13 +503,21 @@ class p25_system(object):
         self.crypt_behavior = int(from_dict(self.config, 'crypt_behavior', 1))
 
         cc_list = from_dict(self.config, 'control_channel_list', "")
+        trunk_site = self.get_trunk_site(self.active_trunk_site) if self.active_trunk_site != "" else None
+        if trunk_site is not None:
+            cc_list = from_dict(trunk_site, 'control_channel_list', cc_list)
+            self.active_trunk_site = from_dict(trunk_site, 'id', self.active_trunk_site)
+            self.active_trunk_site_label = from_dict(trunk_site, 'label', '')
+            self.config['active_trunk_site'] = self.active_trunk_site
+            self.config['active_trunk_site_label'] = self.active_trunk_site_label
+
         if cc_list == "":
             sys.stderr.write("Aborting. P25 Trunking 'control_channel_list' parameter is empty or not found\n")
             sys.exit(1)
 
-        for f in cc_list.split(','):
-            self.cc_list.append(get_frequency(f))
-        self.next_cc()
+        if not self.set_control_channel_list(cc_list, reset_state=False):
+            sys.stderr.write("Aborting. P25 Trunking 'control_channel_list' contains no valid frequencies\n")
+            sys.exit(1)
 
     def set_debug(self, dbglvl):
         self.debug = dbglvl
@@ -541,6 +581,67 @@ class p25_system(object):
                 return group
         return None
 
+    def get_trunk_site(self, trunk_site_id):
+        trunk_sites = from_dict(self.config, 'trunk_sites', [])
+        if not isinstance(trunk_sites, list):
+            return None
+
+        wanted = str(trunk_site_id)
+        for trunk_site in trunk_sites:
+            if not isinstance(trunk_site, dict):
+                continue
+            site_id = str(from_dict(trunk_site, 'id', ''))
+            site_label = str(from_dict(trunk_site, 'label', ''))
+            if wanted == site_id or wanted == site_label:
+                return trunk_site
+        return None
+
+    def get_cc_list_string(self):
+        return ','.join([('%f' % (freq / 1000000.0)).rstrip('0').rstrip('.') for freq in self.cc_list])
+
+    def set_control_channel_list(self, cc_list, reset_state=True):
+        new_cc_list = []
+        for freq in str(cc_list).split(','):
+            freq = freq.strip()
+            if freq == "":
+                continue
+            new_cc_list.append(get_frequency(freq))
+
+        if len(new_cc_list) == 0:
+            return False
+
+        self.cc_list = new_cc_list
+        self.cc_index = -1
+        self.cc_retries = 0
+        self.cc_msgq_id = None
+        self.config['control_channel_list'] = self.get_cc_list_string()
+        if reset_state:
+            self.reset_site_state()
+        self.next_cc()
+        return True
+
+    def reset_site_state(self):
+        self.voice_frequencies = {}
+        self.secondary = {}
+        self.adjacent = {}
+        self.adjacent_data = {}
+        self.rfss_syid = 0
+        self.rfss_rfid = 0
+        self.rfss_stid = 0
+        self.rfss_chan = 0
+        self.rfss_txchan = 0
+        self.rfss_network_active = None
+        self.rfss_lra = None
+        self.sys_service_class = None
+        self.encryption_algid = None
+        self.rx_cc_freq = None
+        self.last_tsbk = 0.0
+        self.stats['tsbk_count'] = 0
+        self.nac = int(ast.literal_eval(from_dict(self.config, "nac", "0")))
+        self.ns_syid = int(ast.literal_eval(from_dict(self.config, "sysid", "0")))
+        self.ns_wacn = int(ast.literal_eval(from_dict(self.config, "wacn", "0")))
+        self.ns_valid = self.nac != 0 and self.ns_wacn != 0 and self.ns_syid != 0
+
     def load_bl_wl(self):
         self.blacklist = {}
         self.whitelist = None
@@ -574,6 +675,21 @@ class p25_system(object):
         self.active_scan_group = from_dict(scan_group, 'id', scan_group_id)
         self.load_bl_wl()
         return scan_group
+
+    def set_trunk_site(self, trunk_site_id):
+        trunk_site = self.get_trunk_site(trunk_site_id)
+        if trunk_site is None:
+            return None
+
+        cc_list = from_dict(trunk_site, 'control_channel_list', '')
+        if not self.set_control_channel_list(cc_list):
+            return None
+
+        self.active_trunk_site = from_dict(trunk_site, 'id', trunk_site_id)
+        self.active_trunk_site_label = from_dict(trunk_site, 'label', '')
+        self.config['active_trunk_site'] = self.active_trunk_site
+        self.config['active_trunk_site_label'] = self.active_trunk_site_label
+        return trunk_site
 
     def read_tags_file(self, tags_file):
         import csv
@@ -1999,6 +2115,10 @@ class p25_system(object):
         d['active_scan_group'] = self.active_scan_group
         d['active_scan_group_label'] = self.active_scan_group_label
         d['whitelist_count'] = 0 if self.whitelist is None else len(self.whitelist)
+        d['trunk_sites'] = from_dict(self.config, 'trunk_sites', [])
+        d['active_trunk_site'] = self.active_trunk_site
+        d['active_trunk_site_label'] = self.active_trunk_site_label
+        d['control_channel_list'] = self.get_cc_list_string()
 
         t = time.time()
 
@@ -2287,6 +2407,7 @@ class p25_receiver(object):
         self.system = system
         self.meta_q = meta_q
         self.meta_stream = from_dict(self.config, 'meta_stream_name', "")
+        self.receiver_role = str(from_dict(self.config, 'receiver_role', from_dict(self.config, 'role', ""))).lower()
         self.tuned_frequency = freq
         self.tuner_idle = False
         self.talkgroups = self.system.get_talkgroups()
@@ -2307,6 +2428,12 @@ class p25_receiver(object):
         
         self.fa_ctrl({'tuner': self.msgq_id, 'cmd': 'crypt_behavior', 'behavior': self.crypt_behavior})
         sys.stderr.write("%s [%d] crypt behavior: %d\n" % (log_ts.get(), self.msgq_id, self.crypt_behavior))
+
+    def can_monitor_control(self):
+        return self.receiver_role != "voice"
+
+    def can_follow_voice(self):
+        return self.receiver_role != "control"
 
     def set_debug(self, dbglvl):
         self.debug = dbglvl
@@ -2378,6 +2505,10 @@ class p25_receiver(object):
             self.current_slot = None
 
     def tune_cc(self, freq):
+        if not self.can_monitor_control():
+            self.idle_rx()
+            return
+
         if freq is None or int(freq) == 0:  # freq will be None when there is already another receiver listening to the control channel
             self.idle_rx()
             return
@@ -2401,6 +2532,9 @@ class p25_receiver(object):
         self.current_slot = None
 
     def tune_voice(self, freq, tgid, slot):
+        if not self.can_follow_voice():
+            return
+
         if freq is None or int(freq) == 0:
             return
 
@@ -2519,7 +2653,7 @@ class p25_receiver(object):
             if self.crypt_behavior > 1:
                 if self.talkgroups[self.current_tgid]['encrypted'] == 1:
                     updated += 1
-                    if self.debug > 1:
+                    if self.debug > 0:
                         sys.stderr.write('%s [%d] skipping encrypted tg(%d)\n' % (log_ts.get(), self.msgq_id, self.current_tgid))
                     self.add_skiplist(self.current_tgid, curr_time + TGID_SKIP_TIME)
 
@@ -2572,7 +2706,7 @@ class p25_receiver(object):
                                 sys.stderr.write('%s [%d] encrypt info: unknown tg=%d, algid=0x%x, keyid=0x%x\n' % (log_ts.get(), self.msgq_id, ga, algid, keyid))
                     if self.crypt_behavior > 1:
                         updated += 1
-                        if self.debug > 1:
+                        if self.debug > 0:
                             sys.stderr.write('%s [%d] skipping encrypted tg(%d)\n' % (log_ts.get(), self.msgq_id, ga))
                         self.add_skiplist(ga, curr_time + TGID_SKIP_TIME)
 
@@ -2709,6 +2843,9 @@ class p25_receiver(object):
         return None, None, None, None
 
     def scan_for_talkgroups(self, curr_time):
+        if not self.can_follow_voice():
+            return
+
         self.check_expired_hold(curr_time)
         hold_active = True if self.hold_tgid is not None and self.hold_mode is True else False  # manual holds are not pre-emptable
         tgid_target = self.hold_tgid if self.hold_tgid is not None else self.current_tgid       # auto hold vs call in progress

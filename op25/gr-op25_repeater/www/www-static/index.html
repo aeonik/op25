@@ -183,8 +183,8 @@
                     <div style="margin: 5px 0; text-align: left;">
                       <label for="callHistorySource" style="color: #ccc;">Call History Source:</label>
                       <select id="callHistorySource" style="margin-left: 5px;">
+                        <option value="voice" selected>Voice Grant (Python)</option>
                         <option value="frequency">Frequency Data</option>
-                        <option value="voice">Voice Grant (Python)</option>
                         <option value="display">Main Display</option>
                       </select>
                     </div>
@@ -296,6 +296,8 @@
               <input type="button" class="tune-button" id="tune3" name="" onclick="this.blur(); f_tune_button('su')" value="&gt;">
               <input type="button" class="tune-button" id="tune4" name="" onclick="this.blur(); f_tune_button('lu')" value="&gt;&gt;">
               <br>
+              <input type="button" class="center-button" id="autoCenter" name="" onclick="this.blur(); f_center_button();" value="CENTER" title="Center nearest spectrum peak">
+              <br>
               <span class="small-label">Error: </span>
               <span class="small-value" id="errorVal">-</span>
             </td>
@@ -309,6 +311,14 @@
               <button id="preset-btn-4" class="" onclick="this.blur(); f_preset(4)">Preset 4</button>
               <button id="preset-btn-5" class="" onclick="this.blur(); f_preset(5)">Preset 5</button>
               <button id="preset-btn-6" class="" onclick="this.blur(); f_preset(6)">Preset 6</button>
+            </td>
+          </tr>
+          <tr id="trunkSiteRow" style="display: none;">
+            <td colspan="3" class="bottom-buttons">
+              <span class="small-label">Trunk/Site</span>
+              <select id="trunkSiteSelect" title="Select trunk/site"></select>
+              <button class="small-button" id="trunkSiteApply" onclick="this.blur(); apply_trunk_site();">Apply</button>
+              <span class="small-value" id="trunkSiteStatus">-</span>
             </td>
           </tr>
           <tr id="scanGroupRow" style="display: none;">
