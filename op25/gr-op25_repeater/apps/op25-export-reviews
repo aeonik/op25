@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Export reviewed OP25 transcript ranges as labeled audio training data."""
+
+import argparse
+import glob
+import json
+import os
+import tempfile
+import wave
+
+REC_DIR = os.path.expanduser("~/.local/share/op25/recordings")
+OUTPUT_DIR = os.path.expanduser("~/.local/share/op25/review-dataset")
+
+
+def atomic_write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    descriptor, temporary_path = tempfile.mkstemp(
+        dir=os.path.dirname(path), prefix=".export-", suffix=".part"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_clip(source, destination, start, end, padding):
+    """Write a timestamped PCM WAV range and return its actual bounds."""
+    with wave.open(source, "rb") as input_audio:
+        rate = input_audio.getframerate()
+        total_frames = input_audio.getnframes()
+        first_frame = max(0, int((start - padding) * rate))
+        last_frame = min(total_frames, int((end + padding) * rate))
+        if last_frame <= first_frame:
+            raise ValueError("empty timestamp range")
+        input_audio.setpos(first_frame)
+        frames = input_audio.readframes(last_frame - first_frame)
+        parameters = input_audio.getparams()
+
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    temporary_path = destination + ".part"
+    try:
+        with wave.open(temporary_path, "wb") as output_audio:
+            output_audio.setparams(parameters)
+            output_audio.writeframes(frames)
+        os.replace(temporary_path, destination)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
+    return round(first_frame / rate, 3), round(last_frame / rate, 3)
+
+
+def iter_reviewed_ranges(rec_dir):
+    for sidecar_path in sorted(glob.glob(os.path.join(rec_dir, "*", "*.json"))):
+        try:
+            with open(sidecar_path, encoding="utf-8") as sidecar_file:
+                sidecar = json.load(sidecar_file)
+        except (OSError, ValueError):
+            continue
+        reviews = sidecar.get("transcriptReviews") or []
+        if not isinstance(reviews, list):
+            continue
+        day = os.path.basename(os.path.dirname(sidecar_path))
+        stem = os.path.basename(sidecar_path)[:-5]
+        audio_path = os.path.join(rec_dir, day, stem + ".wav")
+        if not os.path.isfile(audio_path):
+            continue
+        for review in reviews:
+            if not isinstance(review, dict):
+                continue
+            status = review.get("status")
+            if status not in ("corrected", "verified"):
+                continue
+            try:
+                start = float(review.get("start", 0.0))
+                end = float(review.get("end", 0.0))
+            except (TypeError, ValueError):
+                continue
+            replacement = str(review.get("replacement") or "").strip()
+            if not replacement or end <= start:
+                continue
+            yield {
+                "day": day,
+                "stem": stem,
+                "audioPath": audio_path,
+                "sidecar": sidecar,
+                "review": review,
+                "start": start,
+                "end": end,
+                "text": replacement,
+            }
+
+
+def export_reviews(rec_dir, output_dir, padding=0.15):
+    """Build deterministic clips, JSONL labels, and a decoder prompt file."""
+    clips_dir = os.path.join(output_dir, "clips")
+    records = []
+    prompt_phrases = []
+    prompt_seen = set()
+    skipped = 0
+    for item in iter_reviewed_ranges(rec_dir):
+        review = item["review"]
+        first = int(review.get("startWord", 0))
+        last = int(review.get("endWord", first))
+        clip_name = f"{item['day']}_{item['stem']}_w{first}-{last}.wav"
+        destination = os.path.join(clips_dir, clip_name)
+        try:
+            clip_start, clip_end = write_clip(
+                item["audioPath"],
+                destination,
+                item["start"],
+                item["end"],
+                padding,
+            )
+        except (OSError, ValueError, wave.Error):
+            skipped += 1
+            continue
+        sidecar = item["sidecar"]
+        record = {
+            "audio": os.path.join("clips", clip_name),
+            "text": item["text"],
+            "original": str(review.get("original") or ""),
+            "status": review.get("status"),
+            "callId": f"{item['day']}/{item['stem']}",
+            "start": item["start"],
+            "end": item["end"],
+            "clipStart": clip_start,
+            "clipEnd": clip_end,
+            "talkgroup": sidecar.get("talkgroup", 0),
+            "talkgroupLabel": sidecar.get("talkgroupLabel", ""),
+            "source": sidecar.get("source", 0),
+            "updatedAt": review.get("updatedAt", ""),
+        }
+        records.append(record)
+        original = " ".join(record["original"].casefold().split())
+        corrected = " ".join(record["text"].casefold().split())
+        if record["status"] == "corrected" and corrected != original:
+            phrase = record["text"]
+            if corrected not in prompt_seen:
+                prompt_seen.add(corrected)
+                prompt_phrases.append(phrase)
+
+    manifest = "".join(
+        json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        for record in records
+    )
+    atomic_write_text(os.path.join(output_dir, "manifest.jsonl"), manifest)
+    prompt = ", ".join(prompt_phrases[-100:])
+    atomic_write_text(
+        os.path.join(output_dir, "prompt.txt"),
+        ("Corrected radio vocabulary: " + prompt + "\n") if prompt else "",
+    )
+    atomic_write_text(
+        os.path.join(output_dir, "README.txt"),
+        "manifest.jsonl maps reviewed audio clips to human-approved text.\n"
+        "Corrected and verified ranges are included; zero-timestamp ranges are skipped.\n"
+        "This is a fine-tuning/evaluation dataset and does not alter Whisper weights by itself.\n",
+    )
+    return {"exported": len(records), "skipped": skipped, "output": output_dir}
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Export reviewed OP25 transcript ranges as WAV + JSONL."
+    )
+    parser.add_argument("--dir", default=REC_DIR)
+    parser.add_argument("--output", default=OUTPUT_DIR)
+    parser.add_argument(
+        "--padding",
+        type=float,
+        default=0.15,
+        help="seconds of context to retain on each side of a reviewed range",
+    )
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
+    result = export_reviews(args.dir, args.output, max(0.0, args.padding))
+    print(
+        f"exported {result['exported']} reviewed clips to {result['output']}"
+        + (f" ({result['skipped']} skipped)" if result["skipped"] else "")
+    )
+
+
+if __name__ == "__main__":
+    main()
