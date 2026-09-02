@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 REC_DIR = os.path.expanduser("~/.local/share/op25/recordings")
 UI_DIR = os.path.expanduser("~/.local/share/op25/archive-ui")
@@ -185,6 +185,9 @@ def sidecar_to_call(sidecar_path, sidecar, rec_dir):
         "label": sidecar.get("talkgroupLabel", ""),
         "system": sidecar.get("systemLabel", ""),
         "unit": sidecar.get("source", 0),
+        "sourceLabel": sidecar.get("srctag", ""),
+        "channel": sidecar.get("channel", ""),
+        "slot": sidecar.get("tdma", ""),
         "freq": sidecar.get("frequency", 0),
         "dur": sidecar.get("durationSec", 0),
         "enc": sidecar.get("encrypted", 0),
@@ -370,6 +373,32 @@ def review_records(rec_dir):
     return records
 
 
+def recent_recordings(rec_dir, limit=1000):
+    """Return compact replay metadata for rebuilding the OP25 call table."""
+    fields = (
+        "id",
+        "audio",
+        "timestamp",
+        "dateTime",
+        "talkgroup",
+        "label",
+        "system",
+        "unit",
+        "sourceLabel",
+        "channel",
+        "slot",
+        "freq",
+        "dur",
+        "enc",
+        "emerg",
+        "reviewedText",
+    )
+    return [
+        {field: call.get(field) for field in fields}
+        for call in get_calls(rec_dir)[:limit]
+    ]
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "op25-archive"
     rec_dir = REC_DIR
@@ -424,7 +453,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, call)
 
     def do_GET(self):
-        path = unquote(urlparse(self.path).path)
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
         if path in ("/", "/index.html"):
             ui_path = os.path.join(self.ui_dir, "index.html")
             if not os.path.exists(ui_path):
@@ -439,6 +469,13 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path == "/api/calls":
             return self._json(200, get_calls(self.rec_dir))
+        if path == "/api/history":
+            try:
+                requested = int((parse_qs(parsed.query).get("limit") or [1000])[0])
+            except ValueError:
+                requested = 1000
+            limit = max(1, min(requested, 2000))
+            return self._json(200, recent_recordings(self.rec_dir, limit))
         if path == "/api/areas":
             return self._json(200, load_areas(self.areas_dir))
         if path == "/api/reviews":

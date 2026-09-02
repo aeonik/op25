@@ -94,6 +94,45 @@ def test_load_areas_reuses_and_merges_scan_group_whitelists(tmp_path):
     ]
 
 
+def test_recent_recordings_is_compact_and_keeps_replay_metadata(tmp_path):
+    sidecar_path = make_call(tmp_path)
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar.update(
+        {
+            "channel": 2,
+            "tdma": 1,
+            "srctag": "Engine 2",
+            "frequency": 770768750,
+        }
+    )
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+    MODULE.invalidate_cache()
+
+    history = MODULE.recent_recordings(str(tmp_path), limit=1)
+
+    assert history == [
+        {
+            "id": "2026-09-02/1000_tg32150",
+            "audio": "/audio/2026-09-02/1000_tg32150.wav",
+            "timestamp": 1000,
+            "dateTime": "2026-09-02T11:40:00-04:00",
+            "talkgroup": 32150,
+            "label": "Auburn Hills Fire 1",
+            "system": "",
+            "unit": 0,
+            "sourceLabel": "Engine 2",
+            "channel": 2,
+            "slot": 1,
+            "freq": 770768750,
+            "dur": 2.0,
+            "enc": 0,
+            "emerg": 0,
+            "reviewedText": "Dispatch, Rescue",
+        }
+    ]
+    assert "words" not in history[0]
+
+
 def test_apply_reviews_replaces_a_token_range_without_adding_spaces():
     reviews = [{"startWord": 0, "endWord": 3, "replacement": "Dispatcher"}]
 
