@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Serve the OP25 recording archive and persist transcript reviews."""
+
+import argparse
+import glob
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+REC_DIR = os.path.expanduser("~/.local/share/op25/recordings")
+UI_DIR = os.path.expanduser("~/.local/share/op25/archive-ui")
+SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+CACHE_TTL = 10.0
+MAX_REVIEW_BODY = 64 * 1024
+
+_cache = {"at": 0.0, "calls": [], "rec_dir": None, "lock": threading.Lock()}
+_review_lock = threading.Lock()
+
+
+class ReviewError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def token_spans(text, words):
+    """Map Whisper token indexes onto character offsets in normalized text."""
+    spans = []
+    cursor = 0
+    folded = text.casefold()
+    for word in words:
+        token = str(word.get("w") or "")
+        if not token:
+            spans.append((cursor, cursor))
+            continue
+        start = text.find(token, cursor)
+        if start < 0:
+            start = folded.find(token.casefold(), cursor)
+        if start < 0:
+            # A legacy transcript can differ slightly from its token stream.
+            # Keep ranges monotonic so a review can still be stored safely.
+            start = cursor
+        end = min(len(text), start + len(token))
+        spans.append((start, end))
+        cursor = end
+    return spans
+
+
+def active_reviews(sidecar):
+    reviews = sidecar.get("transcriptReviews") or []
+    return [review for review in reviews if isinstance(review, dict)]
+
+
+def apply_reviews(text, words, reviews):
+    """Apply non-overlapping token-range replacements to transcript text."""
+    if not text or not words or not reviews:
+        return text
+    spans = token_spans(text, words)
+    output = []
+    cursor = 0
+    last_word = -1
+    ordered = sorted(reviews, key=lambda item: int(item.get("startWord", -1)))
+    for review in ordered:
+        try:
+            first = int(review["startWord"])
+            last = int(review["endWord"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if first < 0 or last < first or last >= len(spans) or first <= last_word:
+            continue
+        char_start = spans[first][0]
+        char_end = spans[last][1]
+        output.append(text[cursor:char_start])
+        output.append(str(review.get("replacement") or ""))
+        cursor = char_end
+        last_word = last
+    output.append(text[cursor:])
+    return "".join(output)
+
+
+def sidecar_to_call(sidecar_path, sidecar, rec_dir):
+    day = os.path.basename(os.path.dirname(sidecar_path))
+    stem = os.path.basename(sidecar_path)[:-5]
+    wav = stem + ".wav"
+    if not os.path.exists(os.path.join(rec_dir, day, wav)):
+        return None
+    words = sidecar.get("transcriptWords") or []
+    reviews = active_reviews(sidecar)
+    text = sidecar.get("transcript", "")
+    return {
+        "id": f"{day}/{stem}",
+        "day": day,
+        "audio": f"/audio/{day}/{wav}",
+        "timestamp": sidecar.get("timestamp", 0),
+        "dateTime": sidecar.get("dateTime", ""),
+        "talkgroup": sidecar.get("talkgroup", 0),
+        "label": sidecar.get("talkgroupLabel", ""),
+        "system": sidecar.get("systemLabel", ""),
+        "unit": sidecar.get("source", 0),
+        "freq": sidecar.get("frequency", 0),
+        "dur": sidecar.get("durationSec", 0),
+        "enc": sidecar.get("encrypted", 0),
+        "emerg": sidecar.get("emergency", 0),
+        "gain": sidecar.get("gainApplied", 1.0),
+        "text": text,
+        "reviewedText": apply_reviews(text, words, reviews),
+        "status": sidecar.get("transcriptStatus", ""),
+        "words": words,
+        "reviews": reviews,
+        "meanP": sidecar.get("transcriptMeanP"),
+        "lowWords": sidecar.get("transcriptLowWords"),
+    }
+
+
+def build_index(rec_dir):
+    calls = []
+    for sidecar_path in glob.glob(os.path.join(rec_dir, "*", "*.json")):
+        try:
+            with open(sidecar_path, encoding="utf-8") as sidecar_file:
+                sidecar = json.load(sidecar_file)
+        except (ValueError, OSError):
+            continue
+        call = sidecar_to_call(sidecar_path, sidecar, rec_dir)
+        if call is not None:
+            calls.append(call)
+    calls.sort(key=lambda call: call["timestamp"], reverse=True)
+    return calls
+
+
+def get_calls(rec_dir, force=False):
+    with _cache["lock"]:
+        stale = time.time() - _cache["at"] > CACHE_TTL
+        if force or stale or _cache["rec_dir"] != rec_dir:
+            _cache["calls"] = build_index(rec_dir)
+            _cache["rec_dir"] = rec_dir
+            _cache["at"] = time.time()
+        return _cache["calls"]
+
+
+def invalidate_cache():
+    with _cache["lock"]:
+        _cache["at"] = 0.0
+
+
+def resolve_sidecar(rec_dir, call_id):
+    parts = str(call_id or "").split("/")
+    if len(parts) != 2 or not all(SAFE.fullmatch(part) for part in parts):
+        raise ReviewError(400, "invalid call id")
+    day, stem = parts
+    path = os.path.join(rec_dir, day, stem + ".json")
+    root = os.path.realpath(rec_dir)
+    if os.path.commonpath((root, os.path.realpath(path))) != root:
+        raise ReviewError(403, "forbidden")
+    if not os.path.isfile(path):
+        raise ReviewError(404, "call not found")
+    return path
+
+
+def selected_text(text, words, first, last):
+    spans = token_spans(text, words)
+    return text[spans[first][0] : spans[last][1]]
+
+
+def atomic_write_json(path, data):
+    directory = os.path.dirname(path)
+    descriptor, temporary_path = tempfile.mkstemp(
+        dir=directory, prefix=".review-", suffix=".part"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(data, output, indent=2, sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def save_review(rec_dir, payload):
+    """Validate and persist one correction/verification/removal."""
+    if not isinstance(payload, dict):
+        raise ReviewError(400, "JSON object required")
+    sidecar_path = resolve_sidecar(rec_dir, payload.get("callId"))
+    try:
+        first = int(payload.get("startWord"))
+        last = int(payload.get("endWord"))
+    except (TypeError, ValueError):
+        raise ReviewError(400, "invalid word range") from None
+    action = str(payload.get("action") or "save")
+    status = str(payload.get("status") or "corrected")
+    if action not in ("save", "remove"):
+        raise ReviewError(400, "invalid action")
+    if status not in ("corrected", "verified"):
+        raise ReviewError(400, "invalid review status")
+
+    with _review_lock:
+        try:
+            with open(sidecar_path, encoding="utf-8") as sidecar_file:
+                sidecar = json.load(sidecar_file)
+        except (ValueError, OSError) as error:
+            raise ReviewError(500, f"could not read sidecar: {error}") from error
+
+        words = sidecar.get("transcriptWords") or []
+        text = str(sidecar.get("transcript") or "")
+        if first < 0 or last < first or last >= len(words):
+            raise ReviewError(400, "word range is outside this transcript")
+        original = selected_text(text, words, first, last)
+        replacement = str(payload.get("replacement") or "").strip()
+        if action == "save" and not replacement:
+            raise ReviewError(400, "replacement cannot be empty")
+        if len(replacement) > 500:
+            raise ReviewError(400, "replacement is too long")
+
+        previous = active_reviews(sidecar)
+        retained = [
+            review
+            for review in previous
+            if int(review.get("endWord", -1)) < first
+            or int(review.get("startWord", len(words))) > last
+        ]
+        now = datetime.now(timezone.utc).isoformat()
+        event = {
+            "startWord": first,
+            "endWord": last,
+            "start": round(float(words[first].get("s", 0.0)), 2),
+            "end": round(float(words[last].get("e", 0.0)), 2),
+            "original": original,
+            "replacement": replacement,
+            "status": "removed" if action == "remove" else status,
+            "updatedAt": now,
+        }
+        if action == "save":
+            retained.append(event)
+            retained.sort(key=lambda review: int(review["startWord"]))
+        sidecar["transcriptReviews"] = retained
+        history = sidecar.get("transcriptReviewHistory") or []
+        if not isinstance(history, list):
+            history = []
+        history.append(event)
+        sidecar["transcriptReviewHistory"] = history
+        atomic_write_json(sidecar_path, sidecar)
+
+    invalidate_cache()
+    call = sidecar_to_call(sidecar_path, sidecar, rec_dir)
+    if call is None:
+        raise ReviewError(404, "call audio not found")
+    return call
+
+
+def review_records(rec_dir):
+    """Return active reviews in a model-export-friendly JSON representation."""
+    records = []
+    for call in get_calls(rec_dir):
+        for review in call.get("reviews") or []:
+            records.append(
+                {
+                    "callId": call["id"],
+                    "audio": call["audio"],
+                    "talkgroup": call["talkgroup"],
+                    "label": call["label"],
+                    **review,
+                }
+            )
+    return records
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "op25-archive"
+    rec_dir = REC_DIR
+    ui_dir = UI_DIR
+
+    def log_message(self, *_args):
+        pass
+
+    def _send(self, code, body, content_type, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code, value):
+        body = json.dumps(value).encode("utf-8")
+        self._send(code, body, "application/json", {"Cache-Control": "no-store"})
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+        self.end_headers()
+
+    def do_POST(self):
+        path = unquote(urlparse(self.path).path)
+        if path != "/api/review":
+            return self._json(404, {"error": "not found"})
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return self._json(400, {"error": "invalid content length"})
+        if length <= 0 or length > MAX_REVIEW_BODY:
+            return self._json(413, {"error": "invalid request size"})
+        try:
+            payload = json.loads(self.rfile.read(length))
+            call = save_review(self.rec_dir, payload)
+        except json.JSONDecodeError:
+            return self._json(400, {"error": "invalid JSON"})
+        except ReviewError as error:
+            return self._json(error.status, {"error": error.message})
+        return self._json(200, call)
+
+    def do_GET(self):
+        path = unquote(urlparse(self.path).path)
+        if path in ("/", "/index.html"):
+            ui_path = os.path.join(self.ui_dir, "index.html")
+            if not os.path.exists(ui_path):
+                return self._send(404, b"archive UI missing", "text/plain")
+            with open(ui_path, "rb") as ui_file:
+                body = ui_file.read()
+            return self._send(
+                200,
+                body,
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"},
+            )
+        if path == "/api/calls":
+            return self._json(200, get_calls(self.rec_dir))
+        if path == "/api/reviews":
+            return self._json(200, review_records(self.rec_dir))
+        if path.startswith("/audio/"):
+            return self._serve_audio(path)
+        return self._send(404, b"not found", "text/plain")
+
+    def _serve_audio(self, path):
+        parts = path[len("/audio/") :].split("/")
+        if len(parts) != 2 or not all(SAFE.fullmatch(part) for part in parts):
+            return self._send(400, b"bad path", "text/plain")
+        full_path = os.path.join(self.rec_dir, parts[0], parts[1])
+        root = os.path.realpath(self.rec_dir)
+        if os.path.commonpath((root, os.path.realpath(full_path))) != root:
+            return self._send(403, b"forbidden", "text/plain")
+        if not os.path.exists(full_path):
+            return self._send(404, b"not found", "text/plain")
+        with open(full_path, "rb") as audio_file:
+            data = audio_file.read()
+        byte_range = self.headers.get("Range")
+        if byte_range and byte_range.startswith("bytes="):
+            try:
+                raw_start, _, raw_end = byte_range[6:].partition("-")
+                start = int(raw_start) if raw_start else 0
+                end = int(raw_end) if raw_end else len(data) - 1
+                end = min(end, len(data) - 1)
+                if start < 0 or start > end:
+                    raise ValueError
+                chunk = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header(
+                    "Content-Range", f"bytes {start}-{end}/{len(data)}"
+                )
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(chunk)
+                return None
+            except ValueError:
+                pass
+        return self._send(200, data, "audio/wav", {"Accept-Ranges": "bytes"})
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Serve the OP25 call archive.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18081)
+    parser.add_argument("--dir", default=REC_DIR)
+    parser.add_argument("--ui-dir", default=UI_DIR)
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
+    Handler.rec_dir = args.dir
+    Handler.ui_dir = args.ui_dir
+    count = len(get_calls(args.dir, force=True))
+    print(
+        f"op25-archive: {count} calls indexed, serving on "
+        f"http://{args.host}:{args.port}",
+        flush=True,
+    )
+    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
