@@ -372,9 +372,13 @@ function playWord(card,word){
     try{audio.currentTime=start;}catch(error){return;}
     audio._clipHandler=function(){if(audio.currentTime>=end){audio.pause();stopClip(audio);}};
     audio.addEventListener('timeupdate',audio._clipHandler);
-    audio._clipTimer=setTimeout(function(){if(!audio.paused)audio.pause();stopClip(audio);},
-      Math.max(500,(end-start+0.35)*1000));
-    var promise=audio.play();if(promise&&promise.catch)promise.catch(function(){});
+    var armStopTimer=function(){
+      audio._clipTimer=setTimeout(function(){if(!audio.paused)audio.pause();stopClip(audio);},
+        Math.max(180,(end-start)*1000+80));
+    };
+    var promise=audio.play();
+    if(promise&&promise.then)promise.then(armStopTimer).catch(function(){stopClip(audio);});
+    else armStopTimer();
   };
   if(audio.readyState>=1)play();else{audio.addEventListener('loadedmetadata',play,{once:true});audio.load();}
 }
