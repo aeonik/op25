@@ -19,6 +19,23 @@ def test_inference_fields_enable_token_timestamps():
     assert fields["prompt"] == "Oakland County"
 
 
+def test_effective_prompt_loads_human_feedback_at_inference_time(tmp_path):
+    feedback = tmp_path / "prompt.txt"
+    feedback.write_text(
+        "Corrected radio vocabulary: Corewell Troy\n", encoding="utf-8"
+    )
+
+    prompt = MODULE.effective_prompt("Oakland County dispatch.", str(feedback))
+
+    assert prompt == (
+        "Oakland County dispatch. Corrected radio vocabulary: Corewell Troy"
+    )
+
+
+def test_effective_prompt_tolerates_a_missing_export(tmp_path):
+    assert MODULE.effective_prompt("base", str(tmp_path / "missing")) == "base"
+
+
 def test_parse_verbose_response_preserves_boundaries_and_timestamps():
     result = MODULE.parse_verbose_response(
         {

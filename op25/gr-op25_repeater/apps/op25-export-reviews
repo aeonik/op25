@@ -155,7 +155,10 @@ def export_reviews(rec_dir, output_dir, padding=0.15):
         for record in records
     )
     atomic_write_text(os.path.join(output_dir, "manifest.jsonl"), manifest)
-    prompt = ", ".join(prompt_phrases[-100:])
+    # The decoding prompt is conditioning, not a knowledge base. Keep only
+    # recent corrections and bound it so reviewed text cannot swamp the base
+    # radio vocabulary or make every inference request excessively large.
+    prompt = ", ".join(prompt_phrases[-100:])[:1800].rstrip(" ,")
     atomic_write_text(
         os.path.join(output_dir, "prompt.txt"),
         ("Corrected radio vocabulary: " + prompt + "\n") if prompt else "",

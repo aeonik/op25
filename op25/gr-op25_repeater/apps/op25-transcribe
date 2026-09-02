@@ -18,6 +18,7 @@ import requests
 WHISPER = os.path.expanduser("~/git/whisper.cpp/build/bin/whisper-cli")
 MODEL = os.path.expanduser("~/git/whisper.cpp/models/ggml-large-v3-turbo.bin")
 SERVER_URL = "http://127.0.0.1:18082/inference"
+FEEDBACK_PROMPT = os.path.expanduser("~/.local/share/op25/review-dataset/prompt.txt")
 
 DEFAULT_PROMPT = (
     "Oakland County dispatch. Beaumont Hospital, Ascension, Henry Ford, McLaren, "
@@ -118,6 +119,20 @@ def inference_fields(prompt):
     if prompt:
         fields["prompt"] = prompt
     return fields
+
+
+def effective_prompt(base_prompt, feedback_path):
+    """Append bounded, human-corrected vocabulary without caching it."""
+    if not feedback_path:
+        return base_prompt
+    try:
+        with open(feedback_path, encoding="utf-8") as feedback_file:
+            feedback = " ".join(feedback_file.read(4096).split()).strip()
+    except OSError:
+        return base_prompt
+    if not feedback:
+        return base_prompt
+    return f"{base_prompt} {feedback[:2000]}".strip()
 
 
 def parse_verbose_response(data):
@@ -235,9 +250,10 @@ def transcribe_cli(wav, threads, prompt):
 
 def transcribe(wav, args):
     """Return a transcript and its token metadata, or None on failure."""
+    prompt = effective_prompt(args.prompt, args.feedback_prompt)
     if args.server:
-        return transcribe_server(wav, args.server, args.prompt)
-    text = transcribe_cli(wav, args.threads, args.prompt)
+        return transcribe_server(wav, args.server, prompt)
+    text = transcribe_cli(wav, args.threads, prompt)
     return None if text is None else {"text": text, "words": []}
 
 
@@ -431,6 +447,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
+    parser.add_argument(
+        "--feedback-prompt",
+        default=FEEDBACK_PROMPT,
+        help="human-corrected vocabulary file appended to the decoding prompt",
+    )
     parser.add_argument("--limit", type=int, default=0, help="0 = no limit")
     parser.add_argument("--redo", action="store_true", help="re-transcribe existing")
     parser.add_argument(

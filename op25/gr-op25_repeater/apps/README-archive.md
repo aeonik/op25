@@ -24,8 +24,10 @@ op25-export-reviews
 ```
 
 The default output is `~/.local/share/op25/review-dataset`. `manifest.jsonl`
-contains the clip path and approved label. `prompt.txt` contains distinct human
-corrections that can be appended to the Whisper decoding prompt. This dataset
-does not change the Whisper model weights on its own; it is deliberately kept
-separate until there are enough reviewed examples to fine-tune and evaluate a
-candidate model without degrading the live recognizer.
+contains the clip path and approved label. `prompt.txt` contains bounded,
+distinct human corrections; `op25-transcribe` reads that file for every call
+and appends it to the Whisper decoding prompt. The review export timer refreshes
+it within five minutes of an edit. This provides prompt conditioning, not online
+weight updates. The labeled dataset remains separate until there are enough
+reviewed examples to fine-tune and evaluate a candidate model without degrading
+the live recognizer.

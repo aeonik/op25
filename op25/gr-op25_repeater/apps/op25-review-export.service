@@ -1,0 +1,9 @@
+[Unit]
+Description=Export reviewed OP25 speech labels and correction prompt
+Documentation=file:///home/dave/.local/bin/op25-export-reviews
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/op25-export-reviews
+Nice=10
+IOSchedulingClass=idle

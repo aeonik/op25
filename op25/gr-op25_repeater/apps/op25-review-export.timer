@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh reviewed OP25 speech labels every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=op25-review-export.service
+
+[Install]
+WantedBy=timers.target
