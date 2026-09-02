@@ -2,7 +2,7 @@
 (function() {
     "use strict";
 
-    var base = (location.hostname ? "http://" + location.hostname : "http://127.0.0.1") + ":18081";
+    var base = location.origin + "/archive";
     var historyCache = {at: 0, calls: null, inflight: null};
     var cacheMs = 2000;
     var matchMs = 15000;

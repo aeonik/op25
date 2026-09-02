@@ -29,6 +29,8 @@ import traceback
 import threading
 import uuid
 import collections
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from gnuradio import gr
 from waitress.server import create_server
@@ -43,6 +45,7 @@ my_uuids = []
 q_mutex = threading.Lock()
 u_mutex = threading.Lock()
 plot_pat = re.compile(r'^plot-(?P<channel>\d+)-(?P<mode>[a-z]+)-(?P<sequence>\d+)\.png$')
+archive_base_url = 'http://127.0.0.1:18081'
 
 
 """
@@ -149,6 +152,54 @@ def plot_stream(environ, start_response):
     ])
     return event_iter()
 
+def archive_proxy(environ, start_response):
+    """Proxy replay-only archive endpoints through the OP25 web origin."""
+    path = environ['PATH_INFO'][len('/archive'):]
+    if path != '/api/history' and not path.startswith('/audio/'):
+        body = b'not found'
+        start_response('404 NOT FOUND', [
+            ('Content-Type', 'text/plain'),
+            ('Content-Length', str(len(body)))
+        ])
+        return [body]
+
+    query = environ.get('QUERY_STRING', '')
+    url = archive_base_url + path + (('?' + query) if query else '')
+    headers = {}
+    if environ.get('HTTP_RANGE'):
+        headers['Range'] = environ['HTTP_RANGE']
+    request = Request(url, headers=headers, method=environ['REQUEST_METHOD'])
+
+    try:
+        response = urlopen(request, timeout=5)
+    except HTTPError as error:
+        response = error
+    except URLError as error:
+        sys.stderr.write('archive proxy unavailable: %s\n' % error)
+        body = b'archive unavailable'
+        start_response('502 BAD GATEWAY', [
+            ('Content-Type', 'text/plain'),
+            ('Content-Length', str(len(body))),
+            ('Cache-Control', 'no-store')
+        ])
+        return [body]
+
+    try:
+        body = b'' if environ['REQUEST_METHOD'] == 'HEAD' else response.read()
+        status = '%d %s' % (response.status, response.reason)
+        response_headers = []
+        for name in ('Content-Type', 'Content-Length', 'Content-Range',
+                     'Accept-Ranges', 'Cache-Control'):
+            value = response.headers.get(name)
+            if value is not None:
+                response_headers.append((name, value))
+        if not any(name.lower() == 'content-length' for name, _ in response_headers):
+            response_headers.append(('Content-Length', str(len(body))))
+        start_response(status, response_headers)
+        return [body]
+    finally:
+        response.close()
+
 def post_req(environ, start_response, postdata):
     global my_input_q, my_output_q, my_recv_q, my_port, q_mutex, u_mutex
     valid_req = False
@@ -232,7 +283,11 @@ def http_request(environ, start_response):
 def application(environ, start_response):
     failed = False
     try:
-        if environ['REQUEST_METHOD'] == 'GET' and environ['PATH_INFO'] == '/plot-stream':
+        if (environ['REQUEST_METHOD'] in ('GET', 'HEAD') and
+                (environ['PATH_INFO'] == '/archive/api/history' or
+                 environ['PATH_INFO'].startswith('/archive/audio/'))):
+            result = archive_proxy(environ, start_response)
+        elif environ['REQUEST_METHOD'] == 'GET' and environ['PATH_INFO'] == '/plot-stream':
             result = plot_stream(environ, start_response)
         else:
             result = http_request(environ, start_response)
