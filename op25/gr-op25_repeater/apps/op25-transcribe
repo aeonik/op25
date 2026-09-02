@@ -2,6 +2,7 @@
 """Add Whisper transcripts and token metadata to OP25 recordings."""
 
 import argparse
+import fcntl
 import glob
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 
 import requests
 
@@ -51,6 +53,57 @@ HALLUCINATION_MARKERS = {
     "interesting.",
     "that's right.",
 }
+
+TRANSCRIPT_FIELDS = (
+    "transcript",
+    "transcriptStatus",
+    "transcriptModel",
+    "transcriptWords",
+    "transcriptWordSchema",
+    "transcriptMeanP",
+    "transcriptLowWords",
+)
+
+
+@contextmanager
+def sidecar_write_lock(sidecar_path):
+    """Coordinate atomic sidecar updates with the archive review server."""
+    recording_root = os.path.dirname(os.path.dirname(sidecar_path))
+    lock_path = os.path.join(recording_root, ".sidecar-write.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def write_transcript_update(sidecar_path, transcript_update):
+    """Merge transcript fields into the latest sidecar under a process lock."""
+    with sidecar_write_lock(sidecar_path):
+        with open(sidecar_path, encoding="utf-8") as sidecar_file:
+            latest = json.load(sidecar_file)
+        for field in TRANSCRIPT_FIELDS:
+            latest.pop(field, None)
+        for field in TRANSCRIPT_FIELDS:
+            if field in transcript_update:
+                latest[field] = transcript_update[field]
+        descriptor, temporary_path = tempfile.mkstemp(
+            dir=os.path.dirname(sidecar_path), prefix=".transcribe-", suffix=".part"
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump(latest, output, indent=2, sort_keys=True)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary_path, sidecar_path)
+        except Exception:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+            raise
 
 
 def inference_fields(prompt):
@@ -263,11 +316,10 @@ def process_sidecar(sidecar_path, args):
             sidecar["transcriptStatus"] = status
 
     sidecar["transcriptModel"] = "whisper large-v3-turbo"
-    temporary_path = sidecar_path + ".part"
-    with open(temporary_path, "w", encoding="utf-8") as output:
-        json.dump(sidecar, output, indent=2, sort_keys=True)
-        output.write("\n")
-    os.replace(temporary_path, sidecar_path)
+    try:
+        write_transcript_update(sidecar_path, sidecar)
+    except (OSError, ValueError):
+        return "failed"
     return status
 
 

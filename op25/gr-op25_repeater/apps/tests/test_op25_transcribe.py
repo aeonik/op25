@@ -1,3 +1,4 @@
+import json
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -69,3 +70,28 @@ def test_old_zero_timestamp_tokens_need_repair():
 
     assert MODULE.needs_word_metadata(old)
     assert not MODULE.needs_word_metadata(repaired)
+
+
+def test_transcript_update_preserves_review_written_after_inference(tmp_path):
+    day = tmp_path / "2026-09-02"
+    day.mkdir()
+    sidecar_path = day / "1000_tg32150.json"
+    current = {
+        "talkgroup": 32150,
+        "transcript": "old guess",
+        "transcriptReviews": [{"replacement": "Dispatch", "status": "corrected"}],
+    }
+    sidecar_path.write_text(json.dumps(current), encoding="utf-8")
+    stale_inference_copy = {
+        "talkgroup": 32150,
+        "transcript": "new guess",
+        "transcriptStatus": "ok",
+        "transcriptWords": [{"w": "new", "s": 0.1, "e": 0.3}],
+    }
+
+    MODULE.write_transcript_update(str(sidecar_path), stale_inference_copy)
+
+    stored = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert stored["transcript"] == "new guess"
+    assert stored["transcriptReviews"] == current["transcriptReviews"]
+    assert stored["talkgroup"] == 32150

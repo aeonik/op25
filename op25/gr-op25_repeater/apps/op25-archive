@@ -2,6 +2,7 @@
 """Serve the OP25 recording archive and persist transcript reviews."""
 
 import argparse
+import fcntl
 import glob
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
@@ -168,6 +170,19 @@ def selected_text(text, words, first, last):
     return text[spans[first][0] : spans[last][1]]
 
 
+@contextmanager
+def sidecar_write_lock(sidecar_path):
+    """Coordinate atomic sidecar updates with the transcription workers."""
+    recording_root = os.path.dirname(os.path.dirname(sidecar_path))
+    lock_path = os.path.join(recording_root, ".sidecar-write.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def atomic_write_json(path, data):
     directory = os.path.dirname(path)
     descriptor, temporary_path = tempfile.mkstemp(
@@ -205,7 +220,7 @@ def save_review(rec_dir, payload):
     if status not in ("corrected", "verified"):
         raise ReviewError(400, "invalid review status")
 
-    with _review_lock:
+    with _review_lock, sidecar_write_lock(sidecar_path):
         try:
             with open(sidecar_path, encoding="utf-8") as sidecar_file:
                 sidecar = json.load(sidecar_file)
