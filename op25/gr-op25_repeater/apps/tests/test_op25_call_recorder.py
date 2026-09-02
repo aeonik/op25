@@ -5,7 +5,6 @@ import pathlib
 import tempfile
 import unittest
 
-
 SCRIPT = pathlib.Path(__file__).parents[1] / "op25-call-recorder"
 LOADER = importlib.machinery.SourceFileLoader("op25_call_recorder", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)

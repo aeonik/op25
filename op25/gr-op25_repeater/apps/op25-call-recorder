@@ -76,8 +76,7 @@ def load_control_freqs(path):
                 value = float(tok)
             except ValueError:
                 continue
-            freqs.add(
-                int(round(value * 1e6)) if value < 10000 else int(round(value)))
+            freqs.add(round(value * 1e6) if value < 10000 else round(value))
     return freqs
 
 
@@ -204,10 +203,11 @@ class CallWriter:
 
         tgid = int(meta["tgid"])
         stamp_ms = int(started * 1000)
-        daydir = os.path.join(
-            self.outdir, datetime.fromtimestamp(started).strftime("%Y-%m-%d"))
+        local_started = datetime.fromtimestamp(
+            started, tz=timezone.utc).astimezone()
+        daydir = os.path.join(self.outdir, local_started.strftime("%Y-%m-%d"))
         os.makedirs(daydir, exist_ok=True)
-        base = "%d_tg%d" % (stamp_ms, tgid)
+        base = f"{stamp_ms}_tg{tgid}"
         wav_path = os.path.join(daydir, base + ".wav")
         json_path = os.path.join(daydir, base + ".json")
 
@@ -327,7 +327,7 @@ async def discover_ws_instances(session, url, stop, retry_interval):
             raise RuntimeError("OP25 advertised no audio websocket instances")
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - discovery must keep retrying
             if not warned:
                 LOG.warning("audio websocket discovery failed; retrying: %s", exc)
                 warned = True
@@ -351,7 +351,7 @@ async def poll_metadata(session, url, channel, tracker, interval, stop):
             track_channel_updates(messages, channel, tracker)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a poll failure is transient
             LOG.debug("channel %d metadata poll failed: %s", channel, exc)
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
