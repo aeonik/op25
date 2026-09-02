@@ -184,6 +184,19 @@ function baseGroups(c){
       group.s=Math.min(group.s,token.s);
     }
   });
+  // Token alignment occasionally emits s == e for one token. If neighboring
+  // groups are genuinely timed, use the next boundary (or call duration) so
+  // that isolated word remains replayable. Do not invent ranges when an old
+  // sidecar has zeroes for every token; the repair job handles those.
+  var hasTiming=groups.some(function(group){return group.e>group.s;});
+  if(hasTiming){
+    groups.forEach(function(group,index){
+      if(group.e>group.s)return;
+      var next=groups[index+1],duration=Number(c.dur||0);
+      if(next&&next.s>group.s)group.e=next.s;
+      else if(duration>group.s)group.e=Math.min(duration,group.s+0.35);
+    });
+  }
   return {groups:groups,tail:layout.tail};
 }
 
