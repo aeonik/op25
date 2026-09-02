@@ -1,0 +1,24 @@
+[Unit]
+Description=OP25 MPSCS multi-radio receiver (bladeRF voice, HackRF control)
+Documentation=file:///home/dave/git/op25/op25/gr-op25_repeater/apps/op25-bladerf-newui.json
+After=default.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dave/git/op25/op25/gr-op25_repeater/apps
+# BLADERF_SERIAL= and HACKRF_SERIAL= live outside the repository.
+EnvironmentFile=-%h/.config/op25/sdr-serials.env
+Environment=OP25_LOG_TARGET=journal
+StandardOutput=append:/home/dave/.local/share/op25/op25-bladerf.log
+StandardError=append:/home/dave/.local/share/op25/op25-bladerf.log
+ExecStartPre=/usr/bin/python -c "import waitress"
+ExecStartPre=/usr/bin/bladeRF-cli -d libusb:serial=${BLADERF_SERIAL} -l /usr/share/bladerf/fpga/hostedxA9.rbf
+ExecStart=/home/dave/git/op25/op25/gr-op25_repeater/apps/op25-bladerf-newui.sh 860.7625,855.0125,855.6625
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

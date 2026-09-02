@@ -1,0 +1,174 @@
+{
+    "channels": [
+        {
+            "name": "Voice Channel 1",
+            "receiver_role": "voice",
+            "device": "sdr0",
+            "trunking_sysname": "MPSCS Oakland Simulcast",
+            "demod_type": "cqpsk",
+            "destination": "ws://127.0.0.1:19000",
+            "meta_stream_name": "",
+            "excess_bw": 0.2,
+            "filter_type": "rc",
+            "frequency": 772143750,
+            "if_rate": 24000,
+            "plot": "",
+            "symbol_rate": 4800,
+            "enable_analog": "off",
+            "whitelist": "",
+            "blacklist": "",
+            "crypt_keys": ""
+        },
+        {
+            "name": "Voice Channel 2",
+            "receiver_role": "voice",
+            "device": "sdr0",
+            "trunking_sysname": "MPSCS Oakland Simulcast",
+            "demod_type": "cqpsk",
+            "destination": "ws://127.0.0.1:19001",
+            "meta_stream_name": "",
+            "excess_bw": 0.2,
+            "filter_type": "rc",
+            "frequency": 772143750,
+            "if_rate": 24000,
+            "plot": "",
+            "symbol_rate": 4800,
+            "enable_analog": "off",
+            "whitelist": "",
+            "blacklist": "",
+            "crypt_keys": ""
+        },
+        {
+            "name": "Voice Channel 3",
+            "receiver_role": "voice",
+            "device": "sdr0",
+            "trunking_sysname": "MPSCS Oakland Simulcast",
+            "demod_type": "cqpsk",
+            "destination": "ws://127.0.0.1:19002",
+            "meta_stream_name": "",
+            "excess_bw": 0.2,
+            "filter_type": "rc",
+            "frequency": 772143750,
+            "if_rate": 24000,
+            "plot": "",
+            "symbol_rate": 4800,
+            "enable_analog": "off",
+            "whitelist": "",
+            "blacklist": "",
+            "crypt_keys": ""
+        },
+        {
+            "name": "Voice Channel 4",
+            "receiver_role": "voice",
+            "device": "sdr0",
+            "trunking_sysname": "MPSCS Oakland Simulcast",
+            "demod_type": "cqpsk",
+            "destination": "ws://127.0.0.1:19003",
+            "meta_stream_name": "",
+            "excess_bw": 0.2,
+            "filter_type": "rc",
+            "frequency": 772143750,
+            "if_rate": 24000,
+            "plot": "",
+            "symbol_rate": 4800,
+            "enable_analog": "off",
+            "whitelist": "",
+            "blacklist": "",
+            "crypt_keys": ""
+        },
+        {
+            "name": "Control Channel",
+            "receiver_role": "control",
+            "device": "sdr1",
+            "trunking_sysname": "MPSCS Oakland Simulcast",
+            "demod_type": "cqpsk",
+            "destination": "",
+            "meta_stream_name": "",
+            "excess_bw": 0.2,
+            "filter_type": "rc",
+            "frequency": 860762500,
+            "if_rate": 24000,
+            "plot": "",
+            "symbol_rate": 4800,
+            "enable_analog": "off",
+            "whitelist": "",
+            "blacklist": "",
+            "crypt_keys": ""
+        }
+    ],
+    "devices": [
+        {
+            "args": "bladerf",
+            "frequency": 772143750,
+            "gains": "full:35",
+            "name": "sdr0",
+            "offset": 25000,
+            "ppm": 0.0,
+            "usable_bw_pct": 0.85,
+            "rate": 6144000,
+            "tunable": false
+        },
+        {
+            "args": "hackrf",
+            "frequency": 857587500,
+            "gains": "RF:0,IF:32,BB:24",
+            "gain_mode": false,
+            "name": "sdr1",
+            "offset": 25000,
+            "ppm": 0.0,
+            "usable_bw_pct": 0.85,
+            "rate": 8000000,
+            "tunable": false
+        }
+    ],
+    "trunking": {
+        "module": "tk_p25.py",
+        "chans": [
+            {
+                "sysname": "MPSCS Oakland Simulcast",
+                "nac": "0x797",
+                "sysid": "0x796",
+                "wacn": "0x92493",
+                "control_channel_list": "860.7625,855.0125,855.6625",
+                "whitelist": "",
+                "blacklist": "",
+                "active_scan_group": 1,
+                "scan_groups": [
+                    {
+                        "id": 0,
+                        "label": "All Talkgroups",
+                        "whitelist": ""
+                    },
+                    {
+                        "id": 1,
+                        "label": "NE Oakland / Lake Orion",
+                        "whitelist": "scan-groups/mpscs-oakland-nearby.tsv"
+                    }
+                ],
+                "tgid_tags_file": "mpscs-oakland-tgid-tags.tsv",
+                "rid_tags_file": "",
+                "tdma_cc": false,
+                "crypt_behavior": 2,
+                "presets": [],
+                "site_alias": {}
+            }
+        ]
+    },
+    "metadata": {
+        "module": "icemeta.py",
+        "streams": []
+    },
+    "audio": {
+        "module": "sockaudio.py",
+        "instances": []
+    },
+    "terminal": {
+        "module": "terminal.py",
+        "terminal_type": "http:127.0.0.1:18080",
+        "curses_plot_interval": 0.1,
+        "http_plot_interval": 0.25,
+        "http_plot_directory": "../www/images",
+        "tuning_step_large": 1200,
+        "tuning_step_small": 100
+    }
+}
