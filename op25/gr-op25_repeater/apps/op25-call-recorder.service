@@ -1,0 +1,18 @@
+[Unit]
+Description=OP25 multi-channel per-call audio recorder
+Documentation=file:///home/dave/.local/bin/op25-call-recorder
+After=op25-bladerf.service
+BindsTo=op25-bladerf.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/op25-call-recorder
+Environment=OP25_HTTP=http://127.0.0.1:18080/
+Environment=OP25_REC_DIR=%h/.local/share/op25/recordings
+StandardOutput=append:%h/.local/share/op25/op25-call-recorder.log
+StandardError=append:%h/.local/share/op25/op25-call-recorder.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

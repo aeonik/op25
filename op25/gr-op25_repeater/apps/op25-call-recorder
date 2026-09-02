@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""
+op25-call-recorder -- server-side per-call audio recorder for OP25.
+
+By default the recorder asks OP25 for every audio websocket, then gives each
+channel an independent CallWriter, MetaTracker, metadata poll, and audio
+consumer.  --ws/--channel remain available as a single-channel compatibility
+mode.
+
+OP25's HTTP status and websocket audio are asynchronous: status can lag audio
+by roughly a second, and audio_drain is a mid-call queue flush rather than an
+end-of-transmission marker.  Calls therefore close on an audio silence gap,
+with recent per-channel metadata matched to the completed audio window.
+
+The sidecar field names deliberately mirror rdio-scanner's /api/call-upload
+form fields so an uploader can post a call without re-deriving anything.
+Encrypted calls never appear here: OP25 skiplists them before audio is emitted.
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+import wave
+from collections import deque
+from datetime import datetime, timezone
+
+import aiohttp
+import numpy as np
+import websockets
+
+LOG = logging.getLogger("op25rec")
+
+SAMPLE_RATE = 8000
+SAMPLE_WIDTH = 2
+CHANNELS = 1
+BYTES_PER_SEC = SAMPLE_RATE * SAMPLE_WIDTH * CHANNELS
+
+MIN_CALL_SEC = 0.40
+# Measured continuations cluster just above two seconds.  Three seconds keeps
+# those transmissions intact and materially improves transcription quality.
+HANG_SEC = 3.0
+MAX_CALL_SEC = 300.0
+TG_CHANGE_MIN_IDLE = 0.6
+
+# A P25 control channel never carries voice.  Status may briefly report one
+# while websocket audio for a voice grant is already arriving.
+CC_MATCH_HZ = 12500
+META_HISTORY_SEC = 30.0
+
+DEFAULT_CONFIG = os.path.expanduser(
+    "~/git/op25/op25/gr-op25_repeater/apps/op25-bladerf-newui.active.json")
+
+DEFAULT_TARGET_RMS = 3000.0
+PEAK_CEILING = 29500.0
+SILENCE_RMS = 1.0
+
+
+def load_control_freqs(path):
+    """Return configured control-channel frequencies in Hz."""
+    freqs = set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return freqs
+    for chan in (cfg.get("trunking") or {}).get("chans") or []:
+        for tok in str(chan.get("control_channel_list") or "").split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                value = float(tok)
+            except ValueError:
+                continue
+            freqs.add(
+                int(round(value * 1e6)) if value < 10000 else int(round(value)))
+    return freqs
+
+
+def parse_ws_instances(messages):
+    """Extract {channel_id: websocket_url} from OP25 terminal messages."""
+    if isinstance(messages, dict):
+        messages = [messages]
+    endpoints = {}
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("json_type") != "ws_instances":
+            continue
+        for key, value in message.items():
+            try:
+                channel = int(key)
+            except (TypeError, ValueError):
+                continue
+            if channel < 0 or not isinstance(value, str):
+                continue
+            if not value.startswith(("ws://", "wss://")):
+                continue
+            endpoints[channel] = value
+    return dict(sorted(endpoints.items()))
+
+
+def track_channel_updates(messages, channel, tracker):
+    """Apply only one channel's metadata from channel_update messages."""
+    observed = 0
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("json_type") != "channel_update":
+            continue
+        listed = []
+        for item in message.get("channels", []):
+            try:
+                listed.append(int(item))
+            except (TypeError, ValueError):
+                continue
+        if channel not in listed:
+            continue
+        meta = message.get(str(channel)) or message.get(channel) or {}
+        tracker.observe(meta)
+        observed += 1
+    return observed
+
+
+def normalize_pcm(pcm: bytes, target_rms: float):
+    """Scale a call toward target_rms without clipping. Return (pcm, gain)."""
+    if not pcm or target_rms <= 0:
+        return pcm, 1.0
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    if samples.size == 0:
+        return pcm, 1.0
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    if rms < SILENCE_RMS:
+        return pcm, 1.0
+    gain = target_rms / rms
+    peak = float(np.abs(samples).max())
+    if peak * gain > PEAK_CEILING:
+        gain = PEAK_CEILING / peak
+    if abs(gain - 1.0) < 0.01:
+        return pcm, 1.0
+    out = np.clip(samples * gain, -32768.0, 32767.0).astype("<i2")
+    return out.tobytes(), gain
+
+
+def iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace(
+        "+00:00", "Z")
+
+
+class CallWriter:
+    """Accumulate PCM for one channel and write one call at a time."""
+
+    def __init__(self, outdir: str, channel: int, min_call_sec: float,
+                 target_rms: float):
+        self.outdir = outdir
+        self.channel = channel
+        self.min_call_sec = min_call_sec
+        self.target_rms = target_rms
+        self.reset()
+
+    def reset(self):
+        self.chunks = []
+        self.nbytes = 0
+        self.started = None
+        self.last_audio = None
+        self.start_tgid = None
+
+    def add_audio(self, data: bytes):
+        if not data:
+            return
+        now = time.time()
+        if self.started is None:
+            self.started = now
+        self.last_audio = now
+        self.chunks.append(data)
+        self.nbytes += len(data)
+
+    def drop(self):
+        if self.nbytes:
+            LOG.debug("channel %d: dropping %d buffered bytes",
+                      self.channel, self.nbytes)
+        self.reset()
+
+    @property
+    def duration(self) -> float:
+        return self.nbytes / float(BYTES_PER_SEC)
+
+    def finalize(self, meta: dict | None):
+        """Write WAV + sidecar. Return the WAV path, or None if skipped."""
+        if self.nbytes == 0:
+            return None
+        duration = self.duration
+        started = self.started or time.time()
+        if duration < self.min_call_sec:
+            LOG.debug("channel %d: skipping %.2fs fragment (< %.2fs)",
+                      self.channel, duration, self.min_call_sec)
+            self.reset()
+            return None
+        if not meta or not meta.get("tgid"):
+            LOG.warning("channel %d: discarding %.2fs with no talkgroup attribution",
+                        self.channel, duration)
+            self.reset()
+            return None
+
+        tgid = int(meta["tgid"])
+        stamp_ms = int(started * 1000)
+        daydir = os.path.join(
+            self.outdir, datetime.fromtimestamp(started).strftime("%Y-%m-%d"))
+        os.makedirs(daydir, exist_ok=True)
+        base = "%d_tg%d" % (stamp_ms, tgid)
+        wav_path = os.path.join(daydir, base + ".wav")
+        json_path = os.path.join(daydir, base + ".json")
+
+        pcm, gain = normalize_pcm(b"".join(self.chunks), self.target_rms)
+        tmp = wav_path + ".part"
+        with wave.open(tmp, "wb") as wav_file:
+            wav_file.setnchannels(CHANNELS)
+            wav_file.setsampwidth(SAMPLE_WIDTH)
+            wav_file.setframerate(SAMPLE_RATE)
+            wav_file.writeframes(pcm)
+        os.replace(tmp, wav_path)
+
+        sidecar = {
+            "timestamp": stamp_ms,
+            "dateTime": iso_utc(started),
+            "talkgroup": tgid,
+            "talkgroupLabel": meta.get("tag") or "",
+            "talkgroupTag": meta.get("tag") or "",
+            "systemLabel": meta.get("system") or "",
+            "frequency": int(meta.get("freq") or 0),
+            "source": int(meta.get("srcaddr") or 0),
+            "unit": int(meta.get("srcaddr") or 0),
+            "audioFileName": os.path.basename(wav_path),
+            "audioMime": "audio/wav",
+            "durationSec": round(duration, 3),
+            "sampleRate": SAMPLE_RATE,
+            "gainApplied": round(gain, 4),
+            "channel": self.channel,
+            "srctag": meta.get("srctag") or "",
+            "encrypted": int(meta.get("encrypted") or 0),
+            "emergency": int(meta.get("emergency") or 0),
+            "tdma": meta.get("tdma"),
+            "uploaded": False,
+        }
+        tmp = json_path + ".part"
+        with open(tmp, "w", encoding="utf-8") as sidecar_file:
+            json.dump(sidecar, sidecar_file, indent=2, sort_keys=True)
+            sidecar_file.write("\n")
+        os.replace(tmp, json_path)
+
+        LOG.info("call ch=%d tg=%d src=%s %.2fs gain=%.2fx close=%s -> %s",
+                 self.channel, tgid, sidecar["source"], duration, gain,
+                 getattr(self, "close_reason", "?"), os.path.basename(wav_path))
+        self.reset()
+        return wav_path
+
+
+class MetaTracker:
+    """Keep recent metadata observations for one OP25 channel."""
+
+    def __init__(self, control_freqs=frozenset()):
+        self.history = deque()
+        self.control_freqs = set(control_freqs)
+
+    def is_control(self, meta):
+        frequency = int(meta.get("freq") or 0)
+        if not frequency:
+            return False
+        return any(abs(frequency - cc) <= CC_MATCH_HZ
+                   for cc in self.control_freqs)
+
+    def observe(self, meta: dict):
+        if not meta or not meta.get("tgid"):
+            return
+        now = time.time()
+        previous = self.history[-1][1] if self.history else None
+        if previous and all(previous.get(key) == meta.get(key)
+                            for key in ("tgid", "freq", "srcaddr")):
+            return
+        self.history.append((now, meta))
+        cutoff = now - META_HISTORY_SEC
+        while self.history and self.history[0][0] < cutoff:
+            self.history.popleft()
+
+    def current_tgid(self):
+        for _, meta in reversed(self.history):
+            if not self.is_control(meta):
+                return meta.get("tgid")
+        return self.history[-1][1].get("tgid") if self.history else None
+
+    def best_for(self, started: float, ended: float):
+        """Pick the observation that best describes audio in this window."""
+        if not self.history:
+            return None
+        during = [meta for observed, meta in self.history
+                  if started - 1.0 <= observed <= ended + 1.0]
+        voice = [meta for meta in during if not self.is_control(meta)]
+        if voice:
+            return voice[-1]
+        before_voice = [meta for observed, meta in self.history
+                        if observed <= ended + 1.0 and not self.is_control(meta)]
+        if before_voice:
+            return before_voice[-1]
+        if during:
+            return during[-1]
+        before = [meta for observed, meta in self.history if observed <= ended]
+        return before[-1] if before else self.history[-1][1]
+
+
+async def fetch_ws_instances(session, url):
+    payload = [{"command": "get_ws_instances", "arg1": 0, "arg2": 0}]
+    timeout = aiohttp.ClientTimeout(total=5)
+    async with session.post(url, json=payload, timeout=timeout) as response:
+        response.raise_for_status()
+        messages = await response.json(content_type=None)
+    return parse_ws_instances(messages)
+
+
+async def discover_ws_instances(session, url, stop, retry_interval):
+    """Wait for OP25's HTTP terminal and return all advertised audio sockets."""
+    warned = False
+    while not stop.is_set():
+        try:
+            endpoints = await fetch_ws_instances(session, url)
+            if endpoints:
+                return endpoints
+            raise RuntimeError("OP25 advertised no audio websocket instances")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not warned:
+                LOG.warning("audio websocket discovery failed; retrying: %s", exc)
+                warned = True
+            else:
+                LOG.debug("audio websocket discovery failed: %s", exc)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=retry_interval)
+        except asyncio.TimeoutError:
+            pass
+    return {}
+
+
+async def poll_metadata(session, url, channel, tracker, interval, stop):
+    payload = [{"command": "update", "arg1": 0, "arg2": channel}]
+    while not stop.is_set():
+        try:
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with session.post(url, json=payload, timeout=timeout) as response:
+                response.raise_for_status()
+                messages = await response.json(content_type=None)
+            track_channel_updates(messages, channel, tracker)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.debug("channel %d metadata poll failed: %s", channel, exc)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def close_calls(writer, tracker, stop, hang_sec):
+    """Close a call after silence, a safely-idle TG change, or the hard cap."""
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=0.25)
+            return
+        except asyncio.TimeoutError:
+            pass
+        if not writer.nbytes or writer.last_audio is None:
+            continue
+        now = time.time()
+        idle = now - writer.last_audio
+        current_tgid = tracker.current_tgid()
+        started_on = writer.start_tgid
+        if started_on is None and current_tgid:
+            writer.start_tgid = current_tgid
+            started_on = current_tgid
+        tg_changed = bool(current_tgid and started_on
+                          and current_tgid != started_on
+                          and idle >= TG_CHANGE_MIN_IDLE)
+        too_long = (writer.started is not None
+                    and now - writer.started > MAX_CALL_SEC)
+        if idle >= hang_sec or tg_changed or too_long:
+            reason = ("idle" if idle >= hang_sec else
+                      "tg_change" if tg_changed else "max_len")
+            writer.close_reason = reason
+            writer.finalize(tracker.best_for(writer.started, writer.last_audio))
+
+
+async def consume_audio(channel, ws_url, writer, stop):
+    async for websocket in websockets.connect(
+            ws_url, ping_interval=20, max_size=None):
+        LOG.info("channel %d connected to %s", channel, ws_url)
+        try:
+            async for frame in websocket:
+                if stop.is_set():
+                    break
+                if isinstance(frame, bytes):
+                    writer.add_audio(frame)
+                    continue
+                try:
+                    command = json.loads(frame).get("cmd")
+                except (ValueError, AttributeError):
+                    continue
+                if command == "audio_drain":
+                    pass
+                elif command == "audio_drop":
+                    writer.drop()
+        except websockets.ConnectionClosed:
+            LOG.warning("channel %d websocket closed; reconnecting", channel)
+        except asyncio.CancelledError:
+            raise
+        if stop.is_set():
+            break
+        writer.drop()
+        await asyncio.sleep(2)
+
+
+async def main_async(args):
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig_name in ("SIGINT", "SIGTERM"):
+        try:
+            import signal
+            loop.add_signal_handler(getattr(signal, sig_name), stop.set)
+        except (NotImplementedError, AttributeError):
+            pass
+
+    control_freqs = load_control_freqs(args.config)
+    LOG.info("control channels ignored for attribution: %s",
+             ", ".join("%.4f" % (freq / 1e6)
+                       for freq in sorted(control_freqs)) or "(none found)")
+
+    async with aiohttp.ClientSession() as session:
+        if args.ws:
+            endpoints = {args.channel: args.ws}
+            LOG.info("using explicit single-channel websocket override")
+        else:
+            endpoints = await discover_ws_instances(
+                session, args.http, stop, args.discover_interval)
+        if not endpoints:
+            LOG.info("stopped before audio websocket discovery completed")
+            return
+
+        tasks = []
+        for channel, ws_url in endpoints.items():
+            writer = CallWriter(args.outdir, channel, args.min_call_sec,
+                                args.target_rms)
+            tracker = MetaTracker(control_freqs)
+            LOG.info("recording channel %d from %s -> %s",
+                     channel, ws_url, args.outdir)
+            tasks.extend([
+                asyncio.create_task(poll_metadata(
+                    session, args.http, channel, tracker,
+                    args.poll_interval, stop)),
+                asyncio.create_task(consume_audio(
+                    channel, ws_url, writer, stop)),
+                asyncio.create_task(close_calls(
+                    writer, tracker, stop, args.hang_sec)),
+            ])
+
+        await stop.wait()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    LOG.info("stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Record every OP25 audio channel to WAV + JSON sidecars.")
+    parser.add_argument(
+        "--ws", default=os.environ.get("OP25_WS") or None,
+        help="explicit websocket URL (disables automatic discovery)")
+    parser.add_argument(
+        "--http", default=os.environ.get(
+            "OP25_HTTP", "http://127.0.0.1:18080/"))
+    parser.add_argument(
+        "--outdir", default=os.environ.get(
+            "OP25_REC_DIR", os.path.expanduser(
+                "~/.local/share/op25/recordings")))
+    parser.add_argument(
+        "--channel", type=int,
+        default=int(os.environ.get("OP25_CHANNEL", "0")),
+        help="channel ID used only with --ws")
+    parser.add_argument("--poll-interval", type=float, default=1.0)
+    parser.add_argument("--discover-interval", type=float, default=2.0)
+    parser.add_argument("--min-call-sec", type=float, default=MIN_CALL_SEC)
+    parser.add_argument(
+        "--config", default=DEFAULT_CONFIG,
+        help="OP25 config from which control_channel_list is read")
+    parser.add_argument(
+        "--hang-sec", type=float, default=HANG_SEC,
+        help="close a call after this many seconds without audio")
+    parser.add_argument(
+        "--target-rms", type=float, default=DEFAULT_TARGET_RMS,
+        help="normalise each call toward this RMS (0 disables)")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    if args.channel < 0:
+        parser.error("--channel must be non-negative")
+    if args.poll_interval <= 0 or args.discover_interval <= 0:
+        parser.error("poll and discovery intervals must be positive")
+    if args.hang_sec <= 0 or args.min_call_sec < 0:
+        parser.error("call timing values must be non-negative")
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+    try:
+        asyncio.run(main_async(args))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
