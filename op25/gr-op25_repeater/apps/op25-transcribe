@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Add Whisper transcripts and token metadata to OP25 recordings."""
+
+import argparse
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+
+import requests
+
+WHISPER = os.path.expanduser("~/git/whisper.cpp/build/bin/whisper-cli")
+MODEL = os.path.expanduser("~/git/whisper.cpp/models/ggml-large-v3-turbo.bin")
+SERVER_URL = "http://127.0.0.1:18082/inference"
+
+DEFAULT_PROMPT = (
+    "Oakland County dispatch. Beaumont Hospital, Ascension, Henry Ford, McLaren, "
+    "Corewell. Telegraph Road, Woodward Avenue, Orchard Lake Road, Maple Road, "
+    "Big Beaver, Crooks Road, Rochester Road, Baldwin Road, Dixie Highway, "
+    "Grand River, Joy Road, Nine Mile, Ten Mile, Twelve Mile, I-75, M-59. "
+    "Auburn Hills, Ferndale, Bloomfield Township, Springfield Township, "
+    "Commerce Township, Orion Township, Oakland Township, Walled Lake, Pontiac, "
+    "Royal Oak, Troy, Southfield, Waterford, Novi, Farmington Hills. "
+    "Engine, Ladder, Tower, Rescue, Medic, Squad, Battalion Chief, Captain, "
+    "Chief, Station. Priority one, priority two, copy, standby, en route, "
+    "on scene, clear, dispatch, mutual aid, working fire, medical, transporting."
+)
+
+HALLUCINATION_MARKERS = {
+    "we'll be right back.",
+    "thank you for watching.",
+    "thanks for watching.",
+    "bye.",
+    "you",
+    "thank you.",
+    "subscribe.",
+    ".",
+    "so",
+    "[blank_audio]",
+    "please subscribe.",
+    "okay.",
+    "sorry.",
+    "i think",
+    "good.",
+    "question.",
+    "yeah.",
+    "interesting.",
+    "that's right.",
+}
+
+
+def inference_fields(prompt):
+    """Form fields that make whisper-server return usable token timings."""
+    fields = {
+        "response_format": "verbose_json",
+        "language": "en",
+        "no_timestamps": "false",
+        "token_timestamps": "true",
+        "suppress_nst": "true",
+    }
+    if prompt:
+        fields["prompt"] = prompt
+    return fields
+
+
+def parse_verbose_response(data):
+    """Normalize text while retaining each token's original word boundary."""
+    text = " ".join((data.get("text") or "").split()).strip()
+    words = []
+    for segment in data.get("segments") or []:
+        for word in segment.get("words") or []:
+            raw = str(word.get("word") or "")
+            token = raw.strip()
+            if not token:
+                continue
+            words.append(
+                {
+                    "w": token,
+                    # Whisper marks a new orthographic word with leading
+                    # whitespace. Retaining that bit is what lets the UI join
+                    # "Dis" + "p" + "atch" and attach punctuation correctly.
+                    "leading": bool(raw[:1].isspace()),
+                    "p": round(float(word.get("probability", 0.0)), 3),
+                    "s": round(float(word.get("start", 0.0)), 2),
+                    "e": round(float(word.get("end", 0.0)), 2),
+                }
+            )
+    return {"text": text, "words": words}
+
+
+def transcribe_server(wav, url, prompt):
+    """Transcribe through the resident server so the model stays loaded."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        wav16 = os.path.join(temp_dir, "a.wav")
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                wav,
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                wav16,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0 or not os.path.exists(wav16):
+            return None
+        try:
+            with open(wav16, "rb") as audio_file:
+                files = {"file": ("a.wav", audio_file, "audio/wav")}
+                response = requests.post(
+                    url,
+                    files=files,
+                    data=inference_fields(prompt),
+                    timeout=120,
+                )
+        except (OSError, requests.RequestException):
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            return parse_verbose_response(response.json())
+        except (TypeError, ValueError):
+            return None
+
+
+def transcribe_cli(wav, threads, prompt):
+    """Fallback that reloads whisper-cli for every call."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        wav16 = os.path.join(temp_dir, "a.wav")
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                wav,
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                wav16,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0 or not os.path.exists(wav16):
+            return None
+        command = [
+            WHISPER,
+            "-m",
+            MODEL,
+            "-f",
+            wav16,
+            "-nt",
+            "-t",
+            str(threads),
+            "--suppress-nst",
+            "-l",
+            "en",
+        ]
+        if prompt:
+            command += ["--prompt", prompt]
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False
+        )
+        if result.returncode != 0:
+            return None
+        return " ".join(result.stdout.split()).strip()
+
+
+def transcribe(wav, args):
+    """Return a transcript and its token metadata, or None on failure."""
+    if args.server:
+        return transcribe_server(wav, args.server, args.prompt)
+    text = transcribe_cli(wav, args.threads, args.prompt)
+    return None if text is None else {"text": text, "words": []}
+
+
+def needs_word_metadata(sidecar):
+    """Whether an old transcript lacks boundaries or usable timestamps."""
+    if not (sidecar.get("transcript") or "").strip():
+        return False
+    words = sidecar.get("transcriptWords") or []
+    if not words:
+        return True
+    if any("leading" not in word for word in words):
+        return True
+    return not any(float(word.get("e", 0)) > float(word.get("s", 0)) for word in words)
+
+
+def should_process(sidecar, args):
+    if "transcript" not in sidecar:
+        return True
+    if args.redo:
+        return True
+    return bool(args.repair_word_metadata and needs_word_metadata(sidecar))
+
+
+def process_sidecar(sidecar_path, args):
+    """Transcribe one call and atomically update its JSON sidecar."""
+    try:
+        with open(sidecar_path, encoding="utf-8") as sidecar_file:
+            sidecar = json.load(sidecar_file)
+    except (ValueError, OSError):
+        return "unreadable"
+    if not should_process(sidecar, args):
+        return "already"
+
+    wav = sidecar_path[:-5] + ".wav"
+    if not os.path.exists(wav):
+        return "no_audio"
+    duration = float(sidecar.get("durationSec") or 0.0)
+
+    if duration < args.min_sec:
+        sidecar["transcript"] = ""
+        sidecar["transcriptStatus"] = "skipped_too_short"
+        status = "skipped_too_short"
+    else:
+        result = transcribe(wav, args)
+        if result is None:
+            return "failed"
+        text = result["text"]
+        words = result.get("words") or []
+        for key in (
+            "transcriptWords",
+            "transcriptMeanP",
+            "transcriptLowWords",
+            "transcriptWordSchema",
+        ):
+            sidecar.pop(key, None)
+        if words:
+            sidecar["transcriptWords"] = words
+            sidecar["transcriptWordSchema"] = 2
+            probabilities = [word["p"] for word in words]
+            sidecar["transcriptMeanP"] = round(
+                sum(probabilities) / len(probabilities), 3
+            )
+            sidecar["transcriptLowWords"] = sum(
+                1 for probability in probabilities if probability < 0.5
+            )
+        normalized = text.strip().lower()
+        if not normalized:
+            sidecar["transcript"] = ""
+            sidecar["transcriptStatus"] = status = "empty"
+        elif normalized in HALLUCINATION_MARKERS:
+            sidecar["transcript"] = text
+            sidecar["transcriptStatus"] = status = "suspect_hallucination"
+        else:
+            sidecar["transcript"] = text
+            status = "low_confidence" if duration < args.low_conf_sec else "ok"
+            sidecar["transcriptStatus"] = status
+
+    sidecar["transcriptModel"] = "whisper large-v3-turbo"
+    temporary_path = sidecar_path + ".part"
+    with open(temporary_path, "w", encoding="utf-8") as output:
+        json.dump(sidecar, output, indent=2, sort_keys=True)
+        output.write("\n")
+    os.replace(temporary_path, sidecar_path)
+    return status
+
+
+def pending_sidecars(args):
+    for sidecar_path in sorted(glob.glob(os.path.join(args.dir, "*", "*.json"))):
+        try:
+            with open(sidecar_path, encoding="utf-8") as sidecar_file:
+                sidecar = json.load(sidecar_file)
+        except (ValueError, OSError):
+            continue
+        if should_process(sidecar, args):
+            yield sidecar_path
+
+
+def sweep(args, quiet=False):
+    """Process eligible sidecars in timestamp order."""
+    counts = {}
+    pending = list(pending_sidecars(args))
+    if args.limit:
+        pending = pending[: args.limit]
+    if pending and not quiet:
+        print(f"sweep: {len(pending)} to process", file=sys.stderr, flush=True)
+    for number, sidecar_path in enumerate(pending, 1):
+        status = process_sidecar(sidecar_path, args)
+        counts[status] = counts.get(status, 0) + 1
+        if not quiet and number % 25 == 0:
+            print(f"  {number}/{len(pending)}", file=sys.stderr, flush=True)
+    if counts and not quiet:
+        print(f"sweep done: {counts}", file=sys.stderr, flush=True)
+    return counts
+
+
+def watch(args):
+    """Transcribe new sidecars via inotify, with periodic catch-up sweeps."""
+    sweep(args)
+    stop = threading.Event()
+
+    def sweeper():
+        while not stop.wait(args.sweep_interval):
+            try:
+                sweep(args, quiet=True)
+            except Exception as error:  # noqa: BLE001 - keep the watcher alive
+                print(f"sweep error: {error}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=sweeper, daemon=True).start()
+    command = [
+        "inotifywait",
+        "-m",
+        "-r",
+        "-e",
+        "close_write,moved_to",
+        "--format",
+        "%w%f",
+        args.dir,
+    ]
+    print(f"watching {args.dir}", file=sys.stderr, flush=True)
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+
+    def shutdown(*_args):
+        stop.set()
+        try:
+            process.terminate()
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    try:
+        for line in process.stdout:
+            path = line.strip()
+            if not path.endswith(".json") or path.endswith(".part"):
+                continue
+            status = process_sidecar(path, args)
+            if status not in ("already", "unreadable"):
+                print(
+                    f"{status}  {os.path.basename(path)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+    print("stopped", file=sys.stderr, flush=True)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Transcribe OP25 call recordings.")
+    parser.add_argument(
+        "--dir", default=os.path.expanduser("~/.local/share/op25/recordings")
+    )
+    parser.add_argument(
+        "--min-sec",
+        type=float,
+        default=1.0,
+        help="calls shorter than this are skipped, not transcribed",
+    )
+    parser.add_argument(
+        "--low-conf-sec",
+        type=float,
+        default=2.0,
+        help="calls shorter than this are flagged low confidence",
+    )
+    parser.add_argument("--threads", type=int, default=16)
+    parser.add_argument("--prompt", default=DEFAULT_PROMPT)
+    parser.add_argument("--limit", type=int, default=0, help="0 = no limit")
+    parser.add_argument("--redo", action="store_true", help="re-transcribe existing")
+    parser.add_argument(
+        "--repair-word-metadata",
+        action="store_true",
+        help="only redo transcripts missing token boundaries or timestamps",
+    )
+    parser.add_argument(
+        "--watch", action="store_true", help="transcribe new calls as they arrive"
+    )
+    parser.add_argument(
+        "--server",
+        default=SERVER_URL,
+        help="whisper-server /inference URL; empty string uses whisper-cli",
+    )
+    parser.add_argument(
+        "--sweep-interval",
+        type=float,
+        default=300.0,
+        help="seconds between catch-up sweeps in --watch mode",
+    )
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
+    if args.watch:
+        watch(args)
+    else:
+        sweep(args)
+
+
+if __name__ == "__main__":
+    main()
