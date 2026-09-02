@@ -94,6 +94,7 @@ mark{background:var(--accent-soft);color:var(--fg);border-radius:3px;padding:0 2
     <h1>OP25 Archive</h1>
     <input id="q" type="search" placeholder="Search transcripts, talkgroup, unit ID…" autocomplete="off">
     <select id="fday"><option value="">All days</option></select>
+    <select id="farea"><option value="">All areas</option></select>
     <select id="ftg"><option value="">All talkgroups</option></select>
     <select id="fst">
       <option value="">Any quality</option>
@@ -120,9 +121,10 @@ mark{background:var(--accent-soft);color:var(--fg);border-radius:3px;padding:0 2
 </main>
 <div id="toast" hidden></div>
 <script>
-var ALL=[], VIEW=[], SHOWN=0, PAGE=60, TOAST_TIMER=null;
+var ALL=[], AREAS=[], AREA_TGS={}, VIEW=[], SHOWN=0, PAGE=60, TOAST_TIMER=null;
 var q=document.getElementById('q'), fday=document.getElementById('fday'),
-    ftg=document.getElementById('ftg'), fst=document.getElementById('fst'),
+    farea=document.getElementById('farea'), ftg=document.getElementById('ftg'),
+    fst=document.getElementById('fst'),
     sort=document.getElementById('sort'), list=document.getElementById('list'),
     more=document.getElementById('more'), count=document.getElementById('count'),
     toast=document.getElementById('toast');
@@ -239,9 +241,10 @@ function renderTranscript(c,terms){
 
 function apply(){
   var terms=q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  var day=fday.value,tg=ftg.value,st=fst.value;
+  var day=fday.value,area=AREA_TGS[farea.value],tg=ftg.value,st=fst.value;
   VIEW=ALL.filter(function(c){
     if(day&&c.day!==day)return false;
+    if(area&&!area[String(c.talkgroup)])return false;
     if(tg&&String(c.talkgroup)!==tg)return false;
     if(st==='has'){if(!c.text)return false;}
     else if(st==='reviewed'){if(!(c.reviews||[]).length)return false;}
@@ -310,6 +313,13 @@ function populate(){
   });
   Object.keys(tgs).sort(function(a,b){return (tgs[a]||'').localeCompare(tgs[b]||'');})
     .forEach(function(tg){ftg.insertAdjacentHTML('beforeend','<option value="'+esc(tg)+'">'+esc(tgs[tg])+'</option>');});
+  AREAS.forEach(function(area){
+    var members={};
+    (area.talkgroups||[]).forEach(function(talkgroup){members[String(talkgroup)]=true;});
+    AREA_TGS[area.id]=members;
+    farea.insertAdjacentHTML('beforeend','<option value="'+esc(area.id)+'">'+
+      esc(area.label)+' ('+(area.talkgroups||[]).length+' TGs)</option>');
+  });
 }
 
 function callById(id){
@@ -411,7 +421,7 @@ function submitReview(card,action){
 
 var queryTimer=null;
 q.addEventListener('input',function(){clearTimeout(queryTimer);queryTimer=setTimeout(apply,140);});
-[fday,ftg,fst,sort].forEach(function(element){element.addEventListener('change',apply);});
+[fday,farea,ftg,fst,sort].forEach(function(element){element.addEventListener('change',apply);});
 more.addEventListener('click',render);
 list.addEventListener('click',function(event){
   var word=event.target.closest('.w');
@@ -440,8 +450,12 @@ document.getElementById('theme').addEventListener('click',function(){
     (matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
   root.setAttribute('data-theme',current==='dark'?'light':'dark');
 });
-fetch('/api/calls').then(function(response){return response.json();}).then(function(data){
-  ALL=data;populate();apply();
+Promise.all([
+  fetch('/api/calls').then(function(response){if(!response.ok)throw new Error('calls');return response.json();}),
+  fetch('/api/areas').then(function(response){if(!response.ok)throw new Error('areas');return response.json();})
+    .catch(function(){return [];})
+]).then(function(results){
+  ALL=results[0];AREAS=results[1];populate();apply();
 }).catch(function(error){count.textContent='failed to load';console.log(error);});
 </script>
 </body>

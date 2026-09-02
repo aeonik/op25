@@ -1,0 +1,14 @@
+[Unit]
+Description=OP25 call archive browser (recordings + Whisper transcripts)
+Documentation=file:///home/dave/.local/bin/op25-archive
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/op25-archive --host 127.0.0.1 --port 18081 --areas-dir=%h/git/op25/op25/gr-op25_repeater/apps
+StandardOutput=append:%h/.local/share/op25/op25-archive.log
+StandardError=append:%h/.local/share/op25/op25-archive.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

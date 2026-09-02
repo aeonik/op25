@@ -51,6 +51,49 @@ def test_token_spans_join_subtokens_and_punctuation():
     ]
 
 
+def test_load_areas_reuses_and_merges_scan_group_whitelists(tmp_path):
+    (tmp_path / "scan-groups").mkdir()
+    (tmp_path / "scan-groups" / "oakland.tsv").write_text(
+        "# Northeast Oakland\n32150\tAuburn Hills Fire\n32250\tOrion Fire\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "scan-groups" / "extra.tsv").write_text(
+        "32250\tOrion Fire\n32262\tRochester Hills Fire\n", encoding="utf-8"
+    )
+    base = {
+        "trunking": {
+            "chans": [
+                {
+                    "scan_groups": [
+                        {"id": 0, "label": "All Talkgroups", "whitelist": ""},
+                        {
+                            "id": 1,
+                            "label": "NE Oakland / Lake Orion",
+                            "whitelist": "scan-groups/oakland.tsv",
+                        },
+                    ]
+                }
+            ]
+        }
+    }
+    duplicate = json.loads(json.dumps(base))
+    duplicate["trunking"]["chans"][0]["scan_groups"][1]["whitelist"] = (
+        "scan-groups/extra.tsv"
+    )
+    (tmp_path / "receiver-a.json").write_text(json.dumps(base), encoding="utf-8")
+    (tmp_path / "receiver-b.json").write_text(
+        json.dumps(duplicate), encoding="utf-8"
+    )
+
+    assert MODULE.load_areas(str(tmp_path)) == [
+        {
+            "id": "ne-oakland-lake-orion",
+            "label": "NE Oakland / Lake Orion",
+            "talkgroups": [32150, 32250, 32262],
+        }
+    ]
+
+
 def test_apply_reviews_replaces_a_token_range_without_adding_spaces():
     reviews = [{"startWord": 0, "endWord": 3, "replacement": "Dispatcher"}]
 

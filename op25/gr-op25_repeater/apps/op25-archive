@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlparse
 
 REC_DIR = os.path.expanduser("~/.local/share/op25/recordings")
 UI_DIR = os.path.expanduser("~/.local/share/op25/archive-ui")
+AREAS_DIR = ""
 SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
 CACHE_TTL = 10.0
 MAX_REVIEW_BODY = 64 * 1024
@@ -30,6 +31,84 @@ class ReviewError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def load_talkgroup_file(path):
+    """Read the decimal TGIDs from an OP25 whitelist TSV."""
+    talkgroups = set()
+    try:
+        with open(path, encoding="utf-8") as whitelist_file:
+            for raw_line in whitelist_file:
+                line = raw_line.partition("#")[0].strip()
+                if not line:
+                    continue
+                token = line.split(None, 1)[0]
+                try:
+                    talkgroups.add(int(token, 0))
+                except ValueError:
+                    continue
+    except OSError:
+        return set()
+    return talkgroups
+
+
+def area_id(label):
+    slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
+    return slug or "area"
+
+
+def load_areas(config_dir):
+    """Merge named scan groups from the receiver JSON configurations."""
+    if not config_dir or not os.path.isdir(config_dir):
+        return []
+    merged = {}
+    for config_path in sorted(glob.glob(os.path.join(config_dir, "*.json"))):
+        try:
+            with open(config_path, encoding="utf-8") as config_file:
+                config = json.load(config_file)
+        except (OSError, ValueError):
+            continue
+        channels = (config.get("trunking") or {}).get("chans") or []
+        for channel in channels:
+            if not isinstance(channel, dict):
+                continue
+            for group in channel.get("scan_groups") or []:
+                if not isinstance(group, dict):
+                    continue
+                label = str(group.get("label") or "").strip()
+                whitelist = str(group.get("whitelist") or "").strip()
+                if not label or not whitelist:
+                    continue
+                whitelist_path = whitelist
+                if not os.path.isabs(whitelist_path):
+                    whitelist_path = os.path.join(
+                        os.path.dirname(config_path), whitelist_path
+                    )
+                talkgroups = load_talkgroup_file(whitelist_path)
+                if not talkgroups:
+                    continue
+                key = label.casefold()
+                entry = merged.setdefault(
+                    key, {"id": area_id(label), "label": label, "talkgroups": set()}
+                )
+                entry["talkgroups"].update(talkgroups)
+    areas = []
+    used_ids = set()
+    for entry in sorted(merged.values(), key=lambda item: item["label"].casefold()):
+        identifier = entry["id"]
+        suffix = 2
+        while identifier in used_ids:
+            identifier = f"{entry['id']}-{suffix}"
+            suffix += 1
+        used_ids.add(identifier)
+        areas.append(
+            {
+                "id": identifier,
+                "label": entry["label"],
+                "talkgroups": sorted(entry["talkgroups"]),
+            }
+        )
+    return areas
 
 
 def token_spans(text, words):
@@ -295,6 +374,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "op25-archive"
     rec_dir = REC_DIR
     ui_dir = UI_DIR
+    areas_dir = AREAS_DIR
 
     def log_message(self, *_args):
         pass
@@ -359,6 +439,8 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path == "/api/calls":
             return self._json(200, get_calls(self.rec_dir))
+        if path == "/api/areas":
+            return self._json(200, load_areas(self.areas_dir))
         if path == "/api/reviews":
             return self._json(200, review_records(self.rec_dir))
         if path.startswith("/audio/"):
@@ -409,6 +491,11 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=int, default=18081)
     parser.add_argument("--dir", default=REC_DIR)
     parser.add_argument("--ui-dir", default=UI_DIR)
+    parser.add_argument(
+        "--areas-dir",
+        default=AREAS_DIR,
+        help="directory containing receiver JSON and scan-group whitelist files",
+    )
     return parser.parse_args(argv)
 
 
@@ -416,9 +503,11 @@ def main():
     args = parse_args()
     Handler.rec_dir = args.dir
     Handler.ui_dir = args.ui_dir
+    Handler.areas_dir = args.areas_dir
     count = len(get_calls(args.dir, force=True))
+    area_count = len(load_areas(args.areas_dir))
     print(
-        f"op25-archive: {count} calls indexed, serving on "
+        f"op25-archive: {count} calls and {area_count} areas indexed, serving on "
         f"http://{args.host}:{args.port}",
         flush=True,
     )
