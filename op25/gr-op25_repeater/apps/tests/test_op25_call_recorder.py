@@ -57,6 +57,21 @@ class RecorderTests(unittest.TestCase):
             [{"tgid": 200, "freq": 774668750}],
         )
 
+    def test_one_status_response_updates_every_channel_tracker(self):
+        trackers = {0: FakeTracker(), 1: FakeTracker()}
+        messages = [{
+            "json_type": "channel_update",
+            "channels": ["0", "1"],
+            "0": {"tgid": 100, "freq": 769618750},
+            "1": {"tgid": 200, "freq": 774668750},
+        }]
+
+        count = recorder.track_all_channel_updates(messages, trackers)
+
+        self.assertEqual(count, 2)
+        self.assertEqual(trackers[0].observations[0]["tgid"], 100)
+        self.assertEqual(trackers[1].observations[0]["tgid"], 200)
+
     def test_sidecar_keeps_writer_channel_id(self):
         with tempfile.TemporaryDirectory() as outdir:
             writer = recorder.CallWriter(

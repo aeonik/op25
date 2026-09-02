@@ -121,6 +121,14 @@ def track_channel_updates(messages, channel, tracker):
     return observed
 
 
+def track_all_channel_updates(messages, trackers):
+    """Distribute one non-destructive status response to every tracker."""
+    observed = 0
+    for channel, tracker in trackers.items():
+        observed += track_channel_updates(messages, channel, tracker)
+    return observed
+
+
 def normalize_pcm(pcm: bytes, target_rms: float):
     """Scale a call toward target_rms without clipping. Return (pcm, gain)."""
     if not pcm or target_rms <= 0:
@@ -340,19 +348,22 @@ async def discover_ws_instances(session, url, stop, retry_interval):
     return {}
 
 
-async def poll_metadata(session, url, channel, tracker, interval, stop):
-    payload = [{"command": "update", "arg1": 0, "arg2": channel}]
+async def poll_metadata(session, url, trackers, interval, stop):
+    # The ordinary "update" command includes a destructive read of OP25's
+    # global call-history queue.  API clients must use this status-only command
+    # so they cannot consume rows before the browser sees them.
+    payload = [{"command": "get_channel_status", "arg1": 0, "arg2": 0}]
     while not stop.is_set():
         try:
             timeout = aiohttp.ClientTimeout(total=5)
             async with session.post(url, json=payload, timeout=timeout) as response:
                 response.raise_for_status()
                 messages = await response.json(content_type=None)
-            track_channel_updates(messages, channel, tracker)
+            track_all_channel_updates(messages, trackers)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a poll failure is transient
-            LOG.debug("channel %d metadata poll failed: %s", channel, exc)
+            LOG.debug("metadata poll failed: %s", exc)
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except asyncio.TimeoutError:
@@ -444,21 +455,22 @@ async def main_async(args):
             return
 
         tasks = []
+        trackers = {}
         for channel, ws_url in endpoints.items():
             writer = CallWriter(args.outdir, channel, args.min_call_sec,
                                 args.target_rms)
             tracker = MetaTracker(control_freqs)
+            trackers[channel] = tracker
             LOG.info("recording channel %d from %s -> %s",
                      channel, ws_url, args.outdir)
             tasks.extend([
-                asyncio.create_task(poll_metadata(
-                    session, args.http, channel, tracker,
-                    args.poll_interval, stop)),
                 asyncio.create_task(consume_audio(
                     channel, ws_url, writer, stop)),
                 asyncio.create_task(close_calls(
                     writer, tracker, stop, args.hang_sec)),
             ])
+        tasks.append(asyncio.create_task(poll_metadata(
+            session, args.http, trackers, args.poll_interval, stop)))
 
         await stop.wait()
         for task in tasks:
